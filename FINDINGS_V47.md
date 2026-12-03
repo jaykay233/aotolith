@@ -1377,3 +1377,18 @@ Unchanged, checked after every step above. The reference command, verbatim:
 gives `538a01ea67932df3700293ec90255be0` on the build that carries §20-22. The 120-word
 prefill regression (§15.4 harness, which exercises the tiled FA path with a real mask) is
 `147b86894b03d4e827f938cfa729e182`, unchanged from before this round.
+
+### 21.1 What the 11.7x on the primitive does not buy
+
+Decode is where this kernel is actually on the path, and decode does not move:
+
+| build | decode, D=10, `-n 96` |
+|---|---|
+| before (§19.3) | 5.4, 5.8 |
+| with the widening `mad_f16` | 5.4, 5.7, 5.8 |
+
+A first sample after a cold page cache reads 2.9, which is the usual warm-up artefact, not
+this change. The values match the pre-change sweep, so the kernel is worth keeping for being
+free and exact rather than for a measured end-to-end gain: a decode round is bounded by
+streaming the expert weights, and the `P@V` accumulation it removes is a small share of the
+433 ms of profiled ops per round.
