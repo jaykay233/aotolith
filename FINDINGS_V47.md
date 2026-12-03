@@ -828,34 +828,44 @@ Measured peaks on this board, and the reason the two halves have different ceili
 |---|---|---|
 | A100 cluster, 8 cores @ 1.8 GHz, IME2 q4 | 338.5 GMAC/s | §13 peak probe |
 | A + X100 combined, GEMM with `-x100` column split | **747 GMAC/s** | 2B 10K: 19.8 TMAC in 26.51 s |
-| f32 RVV, all 16 cores (8 lanes/core) | **256 GMAC/s** | 8 lanes × (8×1.8 + 8×2.2) GHz |
+| f32 RVV, per core, measured | **2.5-3.2 MAC/cycle** | `fa_reduce_probe`: 4 m8 fma over d=256 = 100.9 cyc; `ilp`: 4 independent keys = 3.22 MAC/cyc |
+| f32 RVV, all 16 cores, derived | **~80 GMAC/s** | 2.5 MAC/cyc × (8×1.8 + 8×2.2) GHz |
 
 Clock rates read from cpufreq on the board: cores 0-7 (X100) 2.2 GHz, cores 8-15
 (A100/IME2) 1.8 GHz.
 
-Attention is currently at 24.3 GMAC/s, i.e. 9.5% of the f32 vector peak, so it has
-real headroom; the GEMM at 119/301 GMAC/s has more. The floor for the pass, if both
-halves ran at their peaks:
+The f32 vector rate is the number that governs attention, and it is far below the
+lane count: an `e32m8` value is 64 lanes, but four of them over d=256 measure 100.9
+cycles, i.e. 2.5 MAC/cycle, not 64. Issuing four independent chains (four keys at
+once) only lifts it to 3.22 MAC/cycle, so this is throughput, not latency, and no
+amount of interleaving reaches the lane count. An earlier revision of this section
+carried 256 GMAC/s for f32 by multiplying lanes by clock; that was wrong by 3x and
+the floor below is derived from the measured 80 GMAC/s.
+
+Attention is currently at 24.3 GMAC/s, about 30% of that 80 GMAC/s, so it has under
+3x of headroom rather than the 10x the lane count suggested. The floor for the pass:
 
     GEMM      20.9 TMAC / 747 GMAC/s = 28.0 s
-    attention 3.06 TMAC / 256 GMAC/s = 12.0 s
+    attention 3.06 TMAC / 80 GMAC/s  = 38.3 s
     -----------------------------------------
-    floor                             = 40.0 s  =  216 tok/s
+    floor                             = 66.3 s  =  130 tok/s
 
-200 tok/s at 8637 tokens is 43.2 s, so the target sits 7.5% *above* that floor: it is
-not excluded by the MAC count, but it requires ~92% of the f32 vector peak on
-attention simultaneously with ~100% of the combined matrix-engine rate on the GEMM,
-and zero time in the other 20% of the profile. Nothing measured on this board gets
-close to that; the best measured configuration anywhere is the 2B at 203.5 tok/s,
-whose GEMM is 19.8 TMAC (5% *less* than V47's) and whose attention is 2.46 TMAC at
-~123 GMAC/s.
+200 tok/s at 8637 tokens is 43.2 s. **43.2 s is below the 66.3 s floor**, and that
+floor already assumes full issue on the matrix engines and the f32 vector units with
+no memory stalls, no barriers and no rest of the pass. Attention cannot be moved to
+the matrix engines: it is f32 and there is no IME2 path for it. So 200 tok/s is out of
+reach for V47 on this board on the MAC budget alone.
 
-Sizing V47 against that result is the honest projection: GEMM 20.9/0.747 = 28 s,
-attention 3.06/0.123 = 25 s, plus conv/delta-net/concat/norm/barriers, is **55-60 s,
-or 145-157 tok/s**. That is the realistic ceiling for this model on this board, and it
-is a 7-7.7× gain over the current 20.54 tok/s. Reaching it requires porting the whole
-2B recipe (m4 row batching in the MoE GEMM, X100 column offload, a d=256/VLEN=256
-flash-attention kernel) rather than any single fix.
+The comparison that calibrates this is the 2B at 203.5 tok/s: its GEMM is 19.8 TMAC
+(5% less than V47's) and its attention is 2.46 TMAC, and it reaches 123 GMAC/s on
+attention because its head_dim is 128 and its KV cache is f16, so a vector op covers
+twice the elements per lane. V47 has d=256 and runs the generic f32 path.
+
+Sizing V47 against the 2B's achieved rates: GEMM 20.9/0.747 = 28 s, attention
+3.06/0.123 = 25 s, plus conv/delta-net/concat/norm/barriers, is **60-70 s, or 125-145
+tok/s**. That is the realistic ceiling, a 6-7x gain over the current 20.54 tok/s, and
+it needs the whole 2B recipe ported (m4 row batching in the MoE GEMM, X100 column
+offload, a d=256 flash-attention kernel) rather than any single fix.
 
 ### 16.3 Falsified this round
 
@@ -870,3 +880,47 @@ The MoE `MUL_MAT_ID` figure is L2-bandwidth bound on the B column block, not
 issue-bound: each M=1 call streams a 64-column, K=2048 slice (73.7 KB) to do
 131 k MACs, i.e. 1.78 MAC/byte. Closing it needs the m4 row batching, which needs a
 VLEN=256 4-row quantiser that reproduces the m1 per-row scale.
+
+### 16.4 What the attention inner loop actually costs
+
+Three probes, all on the board, sources in `scripts/` (`fa_d256_probe.cpp`,
+`fa_reduce_probe.cpp`).
+
+The dot product's numerics are pinned by the board's VLEN. `ggml_vec_dot_f32` takes
+the `__riscv_v_intrinsic` branch: it packs into `f32m8` (64 lanes), accumulates with
+`vfmacc` (one rounding per term), and closes with a single ordered `vfredusum`. Lane
+`l` owns `k = l, l+64, l+128, l+192`, so any kernel that reorders the reduction
+changes the output. That is the constraint a replacement has to live inside.
+
+Cost of the pieces, d=256, per (query row, key) pair:
+
+| step | cycles @1.8 GHz |
+|---|---|
+| 4 x `vfmacc` m8 (the 256 MAC), no reduction | 100.9 |
+| + `vfredusum` (ordered, what the reference uses) | +47.2 |
+| + `vfredosum` instead | +159.4 |
+
+So the multiply-accumulate is 2.5 MAC/cycle rather than the 64 the 64-lane width
+suggests, and the ordered reduction adds another 32%. `vfredosum` costs 2.6x what
+`vfredusum` does, which is worth knowing because it rules out "swap in the other
+reduction" as a speed knob; they are different operations and only one of them is the
+reference.
+
+Four independent chains only reach 3.22 MAC/cycle, so the loop is throughput-bound and
+not latency-bound: interleaving more work does not fill a pipeline that is already
+full. The measured single-chain rate is 2.51 MAC/cycle, so the entire realistic
+ceiling on this unit is about 3.2 MAC/cycle.
+
+Row batching, which is the one lever that does not touch the reduction, is bit-exact:
+`fa_d256_probe` runs two query rows through one K/V pass with separate accumulators
+and separate max/sum, and both rows match the one-row path byte for byte
+(`row0 yes, row1 yes`). The gain measured on cache-resident keys is 1.12-1.13x
+(269 -> 240 ns per key-row at `nk=256`), so two rows is not enough to move a 30% slice
+much; it would take 4-8 rows, and at 4 rows the accumulators alone would be 32 of the
+32 architectural registers, which is why the vendor kernel uses f16 accumulators and
+d=128.
+
+The probe's absolute throughput must not be read as the model's rate: at `nk=8637` the
+probe streams 8.8 MB of K per query row and becomes memory-bound at 15.5 GB/s, which
+is why it reports 355 ns/key-row there while the model's own attention, with K reused
+across the query rows in a chunk, measures 21 ns/key-row.
