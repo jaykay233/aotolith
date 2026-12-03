@@ -785,3 +785,88 @@ the GEMMs (`MUL_MAT` + `MUL_MAT_ID`, 32%) and attention (18%), and §13.1 alread
 large non-GEMM op, but its inner loop carries a sequential dependency per token (the state matrix is
 updated and immediately re-read by the next token), so it cannot take the same treatment as the two
 above; the ceiling on removing the redundant passes is roughly half its 18%.
+
+## 16. The 10k profile, and why 200 tok/s is not reachable
+
+### 16.1 Measured 10k op breakdown
+
+One run, 8637 tokens, `-ub 10240`, real weights, `GGML_OP_PROFILE=1`. 420.5 s wall,
+48.68 ms/token, 20.54 tok/s.
+
+| op | calls | time | share | ms/token |
+|---|---|---|---|---|
+| `FLASH_ATTN_EXT` | 20 | 125 912 ms | 30.0% | 14.58 |
+| `MUL_MAT_ID` | 240 | 69 284 ms | 16.5% | 8.02 |
+| `GATED_DELTA_NET` | 60 | 63 823 ms | 15.2% | 7.39 |
+| `MUL_MAT` | 782 | 42 176 ms | 10.0% | 4.88 |
+| `SSM_CONV` | 60 | 33 939 ms | 8.1% | 3.93 |
+| `CONCAT` | 60 | 14 183 ms | 3.4% | 1.64 |
+| `ADD` | 860 | 4 587 ms | 1.1% | 0.53 |
+| `UNARY` | 340 | 3 626 ms | 0.9% | 0.42 |
+| `MUL` | 300 | 3 254 ms | 0.8% | 0.38 |
+| `RMS_NORM` | 382 | 2 306 ms | 0.5% | 0.27 |
+| `ARGSORT` | 80 | 1 066 ms | 0.3% | 0.12 |
+| `GLU` | 160 | 945 ms | 0.2% | 0.11 |
+| barrier (all ops) | — | 37 441 ms | 8.9% | 4.33 |
+
+Attention is the largest single item at 10k, not the GEMMs. It grows with length
+(7.34 ms/token at 4k → 14.58 at 8637) while every other op stays flat.
+
+### 16.2 The throughput the MACs require
+
+Total MACs executed at 8637 tokens, derived from the measured times and rates above:
+
+| | MACs | where it comes from |
+|---|---|---|
+| GEMM (`MUL_MAT` + `MUL_MAT_ID`) | 20.9 TMAC | 42.2 s @ 301 GMAC/s + 69.3 s @ 119 GMAC/s |
+| attention (`FLASH_ATTN_EXT`) | 3.06 TMAC | 10 layers × 16 heads × d=256, `L·H·n²·d` |
+| **total** | **24.0 TMAC** | |
+
+Measured peaks on this board, and the reason the two halves have different ceilings:
+
+| engine | peak | source |
+|---|---|---|
+| A100 cluster, 8 cores @ 1.8 GHz, IME2 q4 | 338.5 GMAC/s | §13 peak probe |
+| A + X100 combined, GEMM with `-x100` column split | **747 GMAC/s** | 2B 10K: 19.8 TMAC in 26.51 s |
+| f32 RVV, all 16 cores (8 lanes/core) | **256 GMAC/s** | 8 lanes × (8×1.8 + 8×2.2) GHz |
+
+Clock rates read from cpufreq on the board: cores 0-7 (X100) 2.2 GHz, cores 8-15
+(A100/IME2) 1.8 GHz.
+
+Attention is currently at 24.3 GMAC/s, i.e. 9.5% of the f32 vector peak, so it has
+real headroom; the GEMM at 119/301 GMAC/s has more. The floor for the pass, if both
+halves ran at their peaks:
+
+    GEMM      20.9 TMAC / 747 GMAC/s = 28.0 s
+    attention 3.06 TMAC / 256 GMAC/s = 12.0 s
+    -----------------------------------------
+    floor                             = 40.0 s  =  216 tok/s
+
+200 tok/s at 8637 tokens is 43.2 s, so the target sits 7.5% *above* that floor: it is
+not excluded by the MAC count, but it requires ~92% of the f32 vector peak on
+attention simultaneously with ~100% of the combined matrix-engine rate on the GEMM,
+and zero time in the other 20% of the profile. Nothing measured on this board gets
+close to that; the best measured configuration anywhere is the 2B at 203.5 tok/s,
+whose GEMM is 19.8 TMAC (5% *less* than V47's) and whose attention is 2.46 TMAC at
+~123 GMAC/s.
+
+Sizing V47 against that result is the honest projection: GEMM 20.9/0.747 = 28 s,
+attention 3.06/0.123 = 25 s, plus conv/delta-net/concat/norm/barriers, is **55-60 s,
+or 145-157 tok/s**. That is the realistic ceiling for this model on this board, and it
+is a 7-7.7× gain over the current 20.54 tok/s. Reaching it requires porting the whole
+2B recipe (m4 row batching in the MoE GEMM, X100 column offload, a d=256/VLEN=256
+flash-attention kernel) rather than any single fix.
+
+### 16.3 Falsified this round
+
+| Hypothesis | Result |
+|---|---|
+| The RVV flash-attention kernel is being used and is just slow | **No.** `flash_attn_ext_supported_d_vlen1024_vf16` gates on `d <= 128` and `__riscv_vlenb() == 128`. V47 has d=256 and the board reports vlenb=32 (VLEN=256), so the generic `ggml_compute_forward_flash_attn_ext` runs for all 10 layers. The `vlen1024` kernels are written for VLEN=1024 and cannot be enabled by relaxing the d check. |
+| MoE prefill collapses to 2 working threads over the `NB_COLS` rounding | **No.** `NB_COLS` is 32, not 256, so `ne01=512` splits cleanly into 8×64. The 119 GMAC/s is not a thread-utilisation bug. |
+| IME2 is not compiled in on this build | **No.** `-DRISCV64_SPACEMIT_IME2` is on the `ime.cpp` command line; `use_ime2` is true for the A100 prefer cluster. |
+| MoE prefill can batch 4 rows per GEMM call to cut B traffic 4× | **Blocked, not falsified.** `gemm_kernel_i8i4_hp` supports `count_m >= 4`, but the 4-row A layout must come from `quantize_a_4row_i8_hp`, which only implements `if (vlenb == 128)`. On this board that branch is dead and the m4 path would emit garbage. That quantiser also shares one max-scale across the 4 rows, so even a VLEN=256 port would not be bit-identical to the per-row m1 path. |
+
+The MoE `MUL_MAT_ID` figure is L2-bandwidth bound on the B column block, not
+issue-bound: each M=1 call streams a 64-column, K=2048 slice (73.7 KB) to do
+131 k MACs, i.e. 1.78 MAC/byte. Closing it needs the m4 row batching, which needs a
+VLEN=256 4-row quantiser that reproduces the m1 per-row scale.
