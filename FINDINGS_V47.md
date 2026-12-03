@@ -1,0 +1,317 @@
+# FINDINGS_V47: MiniCPM-V-4.7-35B-A3B Q4_0 on SpacemiT K3
+
+Text-MoE phase only (no mmproj). Targets: **prefill ≥ 200 tok/s**, **decode ≥ 20 tok/s** with DSpark.
+
+Scope: **batch size 1** only. Every number below is B=1 single sequence; no multi-batch row is
+reported, because multi-batch tuning does not transfer to the single-stream target.
+
+## Locked setup
+
+| Item | Value |
+|---|---|
+| Board | SpacemiT K3, 16 cores (8 A100 IME2 + 8 X100), 15 GiB RAM |
+| Target | `MiniCPM-V-4_7-35B-A3B-Q4_0.gguf` (19 714 550 688 B, SHA256 `17887870…f14880`) |
+| Core | `les-core-real.gguf` (1 595 148 512 B) = target minus routed experts |
+| Experts | `experts-q4-real/` 40 × `layer_XXX.bin`, 453 MB each, IME2 layout, 1 769 472 B/expert |
+| Draft | `dspark-real.gguf` (229 976 064 B), arch `dflash`, 5 blocks, 62 tensors |
+| Engine | OpenBMB `llama.cpp-omni` @ `a64932e` + SpacemiT IME2 (`GGML_CPU_RISCV64_SPACEMIT=ON`, `GGML_RV_ZBA=ON`) |
+| Build path | `/home/bianbu/workspace/llama.cpp-omni/build-smt` |
+
+Linux port fixes applied on board:
+
+- Added missing `option(GGML_RV_ZBA ... ON)` so march includes `_zba`
+- Guarded macOS-only `F_NOCACHE` in `src/llama-moe-slot.cpp` with `#ifdef F_NOCACHE`
+
+## 1. Hardware envelope (measured)
+
+### NVMe (fio, `direct=1`, 1 MiB sequential)
+
+| | |
+|---|---|
+| Read bandwidth | **3165 MiB/s** (≈ 3.32 GB/s) |
+| Latency p50 | 310 µs |
+
+Cached/`read()` probes without O_DIRECT can report 3–6 GB/s and are not the LES budget.
+
+### DRAM / IME2 (carried from MiniCPM5-2B FINDINGS)
+
+- Useful stream ≈ 24–27 GB/s on A100 cluster
+- IME2 via `/proc/set_ai_thread`; **`/dev/tcm_sync_mem` does not exist on this firmware**
+- 8 prefer cores for IME2
+
+## 2. Byte budget from the Q4_0 GGUF (authoritative)
+
+Parsed on host with `gguf` (733 tensors):
+
+| Bucket | Size |
+|---|---|
+| Routed experts (`*_exps`) | **18.119 GB** (120 tensors) |
+| Shared FFN | 0.155 GB |
+| Attention | 0.578 GB |
+| Other (embd, norms, lm_head, …) | 0.851 GB |
+
+Per decode token if **core is resident** and only top-8/256 experts stream:
+
+- Active experts ≈ 18.119 × 8/256 = **566 MB/token**
+- At 3.32 GB/s serial NVMe: **≈ 170 ms** I/O floor → **≈ 5.9 tok/s** without overlap or speculation
+- Full active including re-reading core each time ≈ 2150 MB/token → **not viable**
+
+Conclusion (same shape as 2B FINDINGS §2):
+
+1. Core weights must stay resident (~1.6 GB).
+2. Experts must be LES-layout + slot bank + lookahead overlap.
+3. Decode ≥ 20 needs **both** speculative accepts and a compute win. The byte-budget floor above
+   (5.9 tok/s) is *not* the binding constraint in practice — §3 measures a compute floor of
+   7.16 tok/s, which is lower, and it holds even with zero I/O.
+
+Rough accept math: at 100 ms/round (compute+overlapped I/O) need ≥ 2.0 accepts/round; at 150 ms need ≥ 3.0.
+
+## 3. Baselines (real weights, B=1)
+
+All rows: `les-core-real.gguf` + `experts-q4-real`, `--moe-slot-bank 640 --mmap -c 2048 -t 8
+-n 120 --temp 0 --seed 1`, `LLAMA_MOE_IO_THREADS=4`, `SPACEMIT_DISABLE_TCM=1`.
+
+`LLAMA_MOE_DECODE_WINDOW` **unset means disabled, not auto**: the value yields `hit=0` and re-reads
+540 MiB every token. Setting it is the single biggest decode knob.
+
+| Config | prompt ms/tok | gen ms/tok | gen tok/s |
+|---|---|---|---|
+| no decode window (`hit=0`) | 328.8 | 415–435 | 2.3–2.4 |
+| window 64 + lookahead depth 8 | 136.3 | **199.5** | **5.01** |
+| window 64 + lookahead, `SKIP_READ=1` | 63.8 | 139.7 | 7.16 |
+| `SKIP_READ=1`, no window | 63.8 | 157.5 | 6.35 |
+
+Peak RSS with window 64: **7524 MiB** of 15 GiB (`VmHWM`).
+
+Two numbers matter more than the rest:
+
+- **Compute alone caps B=1 decode at 7.16 tok/s.** With all expert I/O removed a token still costs
+  139.7 ms. Reaching 20 tok/s (50 ms/token) needs a 2.8× compute win or speculative accepts; I/O can
+  never be the whole answer.
+- **The decode cache is worth 2.05×** (2.44 → 5.01 tok/s), and it enlarges residency: 72 slots/layer
+  (64 cache + 8 prefetch) × 40 layers = 2560 slots ≈ 4320 MiB. That is why peak RSS is 7.5 GiB
+  rather than the 1.5 GiB core + 640-slot bank the naive budget suggests.
+
+Prefill, same weights, `-b 512 -ub 512`, 784-token prompt:
+
+| | |
+|---|---|
+| Prompt eval | **18.19 tok/s** (54.98 ms/token) |
+| Expert reads | 6006 over 2 ubatches, 10135 MiB total = 12.9 MiB/token |
+| `pread` total | 29276 ms of 43102 ms wall — **68% of prefill is expert I/O** |
+
+Prefill reads 6.7× fewer bytes per token than decode (12.9 vs 86.6 MiB) because 512 tokens in one
+ubatch reuse the same expert rows. Prefill is therefore not a byte problem — it is the syscall
+geometry of §4.
+
+## 4. Expert read geometry (the structural I/O problem)
+
+Both phases log `merge-scan` with the same shape:
+
+| Phase | experts read | runs (syscalls) | avg_run |
+|---|---|---|---|
+| decode, 119 tok | 6106 | 6006 | **1.00** |
+| prefill, 784 tok | 6006 | 5986 | **1.00** |
+
+`avg_run = 1.00` means the merge scanner never coalesces two experts into one `preadv`. Every
+selected expert is a separate 1.69 MiB random read, so the drive delivers latency-bound throughput
+instead of its 3.32 GB/s sequential rate. Decode byte volume is already small (86.6 MiB/token, i.e.
+540 MiB cut by 6.2×), which makes the remaining cost **syscall/seek overhead, not bytes**.
+
+The obvious next lever: rank experts by global selection frequency inside each `layer_XXX.bin`, so
+that hot experts sit adjacent and a token's selections coalesce into runs. This is a layout change
+only — same bytes, same stride, same IME2 block format.
+
+## 5. LES repack
+
+```sh
+python3 tools/moe/experts.py extract \
+  --model MiniCPM-V-4_7-35B-A3B-Q4_0.gguf \
+  --out-dir experts-q4 --force
+python3 tools/moe/strip_experts.py \
+  --model MiniCPM-V-4_7-35B-A3B-Q4_0.gguf \
+  --experts experts-q4 \
+  --out MiniCPM-V-4_7-35B-A3B-Q4_0-les-core.gguf
+```
+
+Run with:
+
+```sh
+export LD_LIBRARY_PATH=/home/bianbu/workspace/llama.cpp-omni/build-smt/bin:$LD_LIBRARY_PATH
+export LLAMA_MOE_LOOKAHEAD_PREFETCH=1
+export LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH=8
+export LLAMA_MOE_DECODE_WINDOW=64     # unset = OFF, not auto
+export LLAMA_MOE_IO_THREADS=4
+
+llama-cli -m les-core-real.gguf \
+  --moe-experts experts-q4-real --moe-slot-bank 640 \
+  -t 8 --mmap -p "..." -n 64
+```
+
+LES knobs (env, from omni `llama-moe-slot.cpp`):
+
+| Env | Role |
+|---|---|
+| `LLAMA_MOE_LOOKAHEAD_PREFETCH=1` | enable cross-layer expert prefetch |
+| `LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH` | layers ahead (8 measured) |
+| `LLAMA_MOE_DECODE_WINDOW` | resident expert cache width; **unset disables the cache** |
+| `LLAMA_MOE_WINDOW_MAX_ROWS` | rows the window serves; must be ≥ `n_max+1` for spec verify |
+| `LLAMA_MOE_IO_THREADS` | expert preadv workers (default 4) |
+| `LLAMA_MOE_MATMUL_SPLIT` | overlap compute of hit experts with miss loads |
+
+## 6. IME2 expert repack (works, measured)
+
+LES expert slices were converted offline from plain Q4_0 into SpacemiT's `q4_0 32x256` interleaved
+layout (`scripts/repack_ime2_experts.py`). The transform is a byte permutation: 589824 B per family
+in, 589824 B out, so `expert_stride` (1769472) and slot geometry are untouched.
+
+Validated byte-for-byte against the reference C++ kernel
+(`repack_q4_0_to_q4_0_256_32_bl_ref` + `make_block_q4_0x32`) compiled standalone.
+
+Engine side, three changes were needed:
+
+1. `is_spacemit_weight()` — a tensor is SpacemiT's if its **root** (`view_src` chain) lives on
+   `CPU_RISCV64_SPACEMIT` or carries SpacemiT traits. Views do not inherit `extra`, so the chain
+   must be walked.
+2. `ggml_backend_dev_attach_tensor_traits` proc address — lets `create_expert_tensor_from_manifest`
+   attach traits to tensors whose content arrives later via `preadv` (the loader's repack step never
+   runs for them).
+3. Expert tensors stay on the alloc-only buft; only the traits are attached.
+
+On the zero-weight placeholder this was worth 1.5 → 3.7 tok/s decode (generic
+`ggml_vec_dot_q4_0_q8_0` vs `gemm_kernel_i8i4_hp`). With real weights the same path is what
+produces the 5.01 tok/s in §3.
+
+Note on TCM: `/dev/tcm_sync_mem` is absent, so `tls_context.tcm_buffer == nullptr` and the
+`MUL_MAT_ID` fast path at `ime.cpp:729` never runs. That path additionally requires
+`valid_ep_count == n_as`, which B=1 (8 selected of 64 slots) can never satisfy. Both conditions
+would have to change before TCM staging helps decode.
+
+## 7. The downloaded file was a zero-filled placeholder (resolved)
+
+The first Q4_0 download contained no weights — truncated at 20 MB and sparse-allocated to the
+nominal size. Evidence, before the fix:
+
+| Tensor | Shape | Type | non-zero sampled |
+|---|---|---|---|
+| `token_embd.weight` | 2048 × 248144 | Q4_0 | **0 / 20001** |
+| `output_norm.weight` | 2048 | F32 | **0 / 8192** |
+| `blk.0.attn_norm.weight` | 2048 | F32 | **0 / 8192** |
+| `blk.0.ssm_a` | 32 | F32 | **0 / 128** |
+| `blk.0.ffn_gate_inp.weight` | 2048 × 256 | F32 | **0 / 20165** |
+| all 40 `layer_*.bin` expert files | 453 MB each | Q4_0 | **0 / 454348** |
+
+Independent confirmation on another machine and engine: vanilla upstream `llama.cpp` (macOS, Metal
+off) reported **PPL = 248144.0000** over 11 chunks — exactly `n_vocab`, the signature of uniform
+logits. `LLAMA_MOE_SKIP_READ=1` produced byte-identical text to a normal run, because the slots were
+already zero.
+
+Fix: re-download with 16-connection `aria2c`, verify SHA256 against the publisher's
+`17887870a621fbb9b39bd468cea4456d975e17e44cd019b05b5b2b6552f14880`, confirm 98.99% of sampled bytes
+non-zero, then re-run extract → repack → strip. Inference now produces coherent output
+(`"The capital of France is Paris."`), so **every performance number in this document is from real
+weights**. Any number predating this section was measured on zero weights and is void.
+
+## 8. Falsified / limits
+
+Each entry is a hypothesis that was implemented and measured, not a guess.
+
+| Hypothesis | Result |
+|---|---|
+| Partition `MUL_MAT_ID` by **expert** instead of by column block, so each of 8 threads owns one expert and computes all 512 columns | **No effect.** 211.38 ms/token vs 211.35 baseline. The MoE kernel is bound by its inner dequant + `vmadot` stream, not by GEMM invocation count or throwaway `b_col` staging. |
+| Vectorize `ssm_conv` inner loop with `vlse32` strided column loads (4 taps × VFMACC) | **Negative.** 261.36 ms/token vs 214.74. The 16-byte-strided gather costs more than the scalar 4-tap MACs it replaces. Reverted. |
+| `INNER_BLK_LOOP754` (33.6% of decode) is the Q6_K LM head, the model's only Q6_K tensor | **False.** In prefill the same symbol drops to 16.0% while `ssm_conv` rises to 32.9%, so it is the MoE expert kernel's inner loop, and it scales with expert work not vocabulary. |
+| TCM staging accelerates B=1 expert GEMM | **Unreachable.** `/dev/tcm_sync_mem` missing ⇒ `tcm_buffer == nullptr`; the fast path also demands `valid_ep_count == n_as`, false at 8-of-64. |
+| Leaving `LLAMA_MOE_DECODE_WINDOW` unset lets the engine pick a sane window from the bank | **False.** Unset disables the cache: `hit=0`, 540 MiB/token, 2.3–2.4 tok/s. |
+| Lowering `-t` to reduce OpenMP barrier cost | **Crash.** `ggml_backend_cpu_riscv64_spacemit_set_numa_thread_affinity` aborts on any thread count other than 8, because the prefer-core mask is `0xff00`. |
+| Monolithic Q4_0 resident decode | Impossible on 15 GiB (19.7 GB file); never run. |
+
+## 9. Decode profile, B=1 real weights
+
+`perf record -F 500`, window 64 + lookahead, 120 tokens.
+
+| Symbol | Share | What it is |
+|---|---|---|
+| `INNER_BLK_LOOP754` | **33.6%** | IME2 expert kernel inner loop (Q4_0 dequant + `smt.vmadot`) |
+| `gemm_kernel_i8i8_m1` | **12.3%** | the m=1 GEMM itself |
+| libgomp (3 barrier addrs) | **18.6%** | thread synchronisation, 9.4 + 4.8 + 4.5 |
+| `ggml_compute_forward_ssm_conv` | 7.9% | scalar SSM conv, generic path |
+| `ggml_vec_dot_f32` | 7.0% | generic F32 dot |
+| `memcpy_main_loop34` | 3.3% | slot / tensor copies |
+| `ggml_compute_forward_gated_delta_net` | 2.8% | generic path |
+
+MoE ≈ 46%, non-MoE generic RVV ≈ 18%, synchronisation ≈ 19%. Synchronisation outweighs the GEMM
+itself, which is the structural cost of running 320 small `MUL_MAT_ID` ops per token on 8 threads.
+
+Prefill profile (512-token ubatch) for contrast:
+
+| Symbol | Share |
+|---|---|
+| `ggml_compute_forward_ssm_conv` | **32.9%** |
+| `INNER_BLK_LOOP754` | 16.0% |
+| `forward_concat<int>` | 10.8% |
+| `ggml_vec_dot_f32` | 10.7% |
+| `_KsubBLK_LPST977` | 7.6% |
+| `ggml_compute_forward_gated_delta_net` | 4.2% |
+| `repack_q6_k_to_q8_0_32_bl_ref` | 3.3% |
+
+Prefill's top cost is the scalar SSM conv, not the MoE kernels. Any prefill work starts there.
+
+## 10. DSpark: blocked, not slow
+
+The draft artifact is a **draft head, not a model**: `tensors=62`, `architecture=dflash`,
+`dflash.block_count=5`, no `token_embd`, and `markov_w1/w2` at 256 × 248144. It expects to borrow
+the target model's embeddings through a paired context.
+
+Both attempts fail in the loader:
+
+| Attempt | Error |
+|---|---|
+| `llama-completion -md …` | `error: invalid argument: -md` — that binary is built without speculative params |
+| `llama-cli -md … --spec-type draft-dspark` | `[spec] failed to measure draft model memory: failed to create llama_context from model` |
+| `llama-cli -md … --spec-type draft-dflash` | `failed to initialize the context: dflash requires ctx_other to be set (this warning is normal during memory fitting)` |
+
+`ctx_other` is the target context. So enabling DSpark is an integration task — create the draft
+context *attached to* the target context instead of standalone — not a tuning task. Both runs
+otherwise hang until timeout, so no DSpark throughput figure exists. The earlier 2.6 tok/s at
+`n_max=5` came from the zero-weight placeholder and is void (§7).
+
+The design constraint that remains true: verification widens the per-step expert union, so accepts
+must outrun the extra reads. At the §3 numbers, a round costs ~200 ms; 20 tok/s needs 4 accepts per
+round.
+
+## 11. Model geometry (from the real GGUF)
+
+| Field | Value |
+|---|---|
+| `block_count` | 40 |
+| `full_attention_interval` | 4 |
+| `attention.recurrent_layers` | 40 bools `[T,T,T,F,…]` — **30 recurrent + 10 full attention** |
+| `embedding_length` | 2048 |
+| `attention.head_count` / `head_count_kv` | 16 / 2 |
+| `attention.key_length` / `value_length` | 256 / 256 |
+| `rope.dimension_count` / `dimension_sections` | 64 / `[11, 11, 10, 0]` |
+| `expert_count` / `expert_used_count` | 256 / 8 |
+| `expert_feed_forward_length` (routed and shared) | 512 |
+| `ssm.inner_size` / `state_size` / `group_count` / `conv_kernel` / `time_step_rank` | 4096 / 128 / 16 / 4 / 32 |
+| `output.weight` | Q6_K, 2048 × 248144 (the model's only Q6_K tensor) |
+| `token_embd.weight` | Q4_0, 2048 × 248144 |
+| Top-k / vocab | `top_k = 20`, vocab 248144 |
+
+Layer 0 (recurrent), shapes as `(ne0, ne1)`:
+
+| Tensor | Shape | Type |
+|---|---|---|
+| `attn_qkv.weight` | 2048 × 8192 | Q4_0 |
+| `attn_gate.weight` | 2048 × 4096 | Q4_0 |
+| `ssm_conv1d.weight` | 4 × 8192 | F32 |
+| `ssm_out.weight` | 4096 × 2048 | Q4_0 |
+| `ssm_alpha.weight` / `ssm_beta.weight` | 2048 × 32 | Q4_0 |
+| `ssm_a` / `ssm_dt.bias` | 32 | F32 |
+| `ssm_norm.weight` | 128 | F32 |
+| `ffn_gate_shexp.weight` / `ffn_up_shexp.weight` | 2048 × 512 | Q4_0 |
+| `ffn_down_shexp.weight` | 512 × 2048 | Q4_0 |
+| `ffn_gate_inp.weight` | 2048 × 256 | F32 |
+
+The shared-expert FFN is narrow (512 vs the 2048 hidden), so it is 0.155 GB total and stays resident;
+it is not a plausible place to find time.
