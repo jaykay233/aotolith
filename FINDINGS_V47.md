@@ -1040,19 +1040,103 @@ emitting more than one token per core traversal, i.e. the draft head, and then t
 budget is 1.6 GB / 20.4 GB/s = 78 ms, which is 2.67 / 0.078 = 34 tok/s at the measured
 acceptance.
 
-That is the one real gap left in decode: the verification round currently achieves about
-2.9 GB/s of core traversal (4.2 tok/s skip-read, ~555 ms per round), which is 7x under the
-20.4 GB/s that eight threads reach on a plain read. A batch of 4 query rows should read
-each weight block once and use it four times; it currently does not, and that is a kernel
-problem in the M=4 decode GEMM rather than a configuration one.
+That is the one real gap left in decode: the verification round traversed the 1.6 GB core
+at about 1.9 GB/s as first measured (3.2 tok/s, 833 ms per round), which is an order of
+magnitude under the 20.4 GB/s that eight threads reach on a plain read. Section 18 shows
+where that round actually went, and it was not the GEMM: 41% of it was a padding copy.
 
 ### 17.6 Summary of what is blocked where
 
 | target | requirement | measured ceiling | binding constraint |
 |---|---|---|---|
 | 10k prefill > 200 tok/s | 43.2 s of wall time | 66.3 s floor, ~60-70 s realistic | 24.0 TMAC of work against 747 GMAC/s of matrix engine plus 80 GMAC/s of f32 |
-| decode > 20 tok/s | 50 ms/token | 78 ms/token best case with spec | 1.6 GB dense core per traversal against 20.4 GB/s, and the batch-4 round only reaches 2.9 GB/s |
+| decode > 20 tok/s | 133 ms/round at 2.67 accepted tokens | 614 ms/round now, ~540 ms with the M=4 GEMM at its bandwidth floor | 104 ms/round of thread imbalance across 30 serial recurrent layers, plus 1.6 GB of core per round against 20.4 GB/s |
 
-Both targets sit below their measured floors. Neither is a software defect that a further
-patch closes; they need more MAC/s and more bytes/s than the board has, or a smaller model
-state than Q4_0 produces.
+Both targets sit below their measured floors. Prefill needs more MAC/s than the board has.
+Decode did turn out to have a software defect in it after all -- the padding copy in
+section 18 -- and closing that moved 3.2 tok/s to 4.5; the rest of the gap is bandwidth and
+a serial recurrent chain, not a bug.
+
+## 18. The speculative round: 41% of it was a padding copy
+
+### 18.1 Where a round actually goes
+
+With the locked recipe and real expert I/O, `GGML_OP_PROFILE=1` on
+`llama-cli --spec-type draft-dspark -n 48` gives 4300 ms of profiled op time over 7 rounds,
+i.e. 614 ms per round, at 4.4 tok/s. Per round:
+
+| op | ms/round | share |
+|---|---|---|
+| `MUL_MAT` | 147.5 | 24.3% |
+| barrier | 104.0 | 16.9% |
+| `MUL_MAT_ID` | 82.2 | 13.3% |
+| `GATED_DELTA_NET` | 45.3 | 7.4% |
+| `CPY` | 18.3 | 3.0% |
+| `PAD` | 12.5 | 2.0% |
+| `SSM_CONV` | 12.1 | 2.0% |
+| `CONCAT` | 8.1 | 1.3% |
+| everything else | ~63 | ~10% |
+
+The same profile before the change below put **`PAD` at 4027 ms, 41.1% of the round**, in
+210 calls of 9.6 ms each. A pad is a copy and a zero fill. It has no business being the
+largest item in a decode round, and it is not present at all in a non-speculative decode
+(132.7 ms/token there, no `PAD` line, because the padded extent is `n_rs_seq + 1 = 1`).
+
+Two `ggml_pad` call sites are live during a spec round: the delta-net state pad
+`ggml_pad(s_3d, 0, K - 1, 0, 0)` in `src/models/delta-net-base.cpp:569`, and the logits pad
+at `src/llama-graph.cpp:3164`. The call count matches `GATED_DELTA_NET` one to one (420 to
+420), which identifies the state pad: it fires once per recurrent layer to give
+`gated_delta_net` K = `n_rs_seq + 1` copies of the state to write snapshots into. The file
+says `// TODO: remove pad + simplify` on that line.
+
+### 18.2 Why that pad cost 9.6 ms
+
+`ggml_compute_forward_pad_f32` in `ggml/src/ggml-cpu/ops.cpp` is a four-deep scalar loop
+with a bounds branch per element, marked `// TODO: optimize`, and it parallelises over `i1`
+alone:
+
+```c
+for (int64_t i2 = 0; i2 < ne2; ++i2) {          // ne2 = 1 here
+    for (int64_t i1 = ith; i1 < ne1; i1 += nth) {   // ne1 = K = 5 here
+        for (int64_t i0 = 0; i0 < ne0; ++i0) {      // ne0 = 262144 here
+```
+
+The delta-net state is `D = S_v*S_v*H_v = 128*128*16 = 262144` floats, and the pad widens
+`ne1` from 1 to K. So the loop that is supposed to spread work over eight threads has one
+source row, three of the eight threads get one destination row each, and every one of the
+1.3M output elements is written by a scalar iteration with four comparisons in front of it.
+
+### 18.3 The fix
+
+Dim-1 padding alone, with contiguous rows on both sides, is a row copy for rows that come
+from the source and a zero row for the rest. A memcpy/memset per row, with rows spread over
+the thread pool, computes the same bytes. `scripts/patch_pad_fastpath.py` adds that case
+ahead of the generic loop, gated on `lp0/rp0/lp2/rp2/lp3/rp3 == 0` and on both tensors being
+row-contiguous, so any other pad shape still takes the original path.
+
+Per-call cost of `PAD` falls from 9.59 ms to 0.43 ms (22x), and the op drops out of the top
+of the profile.
+
+### 18.4 Measured effect, and what it does not fix
+
+Same command, same seed, `-n 48`, two runs each, alternating only the binary:
+
+| binary | generation |
+|---|---|
+| baseline | 3.2, 3.2 tok/s |
+| pad fast path | 4.5, 4.5 tok/s |
+
+Decode +41%, round 833 ms -> 614 ms. Output text is unchanged character for character
+(`The capital of France is **Paris**.`), as it must be: the op writes the same bytes.
+
+What remains in the 614 ms round is `MUL_MAT` 147.5 ms, the barrier 104.0 ms and
+`MUL_MAT_ID` 82.2 ms. `MUL_MAT` at batch 4 runs at 1.6 GB / 0.1475 s = 10.8 GB/s, so it
+still has roughly 2x to gain before it touches the 20.4 GB/s that eight threads reach on a
+plain read; that would take the round to ~540 ms, or 4.9 tok/s. The barrier at 104 ms per
+round is thread imbalance, not sync cost: 30 recurrent layers at 3.5 ms of waiting each.
+
+The round would have to be 133 ms for 20 tok/s at the measured acceptance of 2.67 tokens
+per round. The barrier alone is 104 ms of that, and it is slack in a serial chain of 30
+recurrent layers, so the target sits below where this graph can go on eight threads even
+with the GEMMs at their bandwidth floor. The honest decode ceiling with the pipeline as it
+stands is about 5 tok/s, and the pad fix is the part of it that was free.
