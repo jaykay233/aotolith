@@ -109,7 +109,7 @@ Prefill reads 6.7× fewer bytes per token than decode (12.9 vs 57.6 MiB) because
 ubatch reuse the same expert rows. Prefill is therefore not a byte problem either — at 68% of wall
 it is the read latency of ~128 separate 1.69 MiB reads per layer, i.e. the §4 geometry.
 
-## 4. Expert read geometry, and why I/O work is finished
+## 4. Expert read geometry: volume levers exhausted
 
 Steady-state decode over 250 tokens: **34 expert reads per token, 57.6 MiB**, each read a separate
 1.69 MiB `preadv` (`miss=8503 bytes=14348.8 MiB` over 249 steps). That is 0.85 reads per layer, so
@@ -141,8 +141,11 @@ Reverted; the files round-trip exactly (single-layer md5 verified both direction
 The window cuts misses by 21% and bytes by 21%, and the clock does not move. Warm cache at W=128
 costs ~12 GiB of the 15 GiB, so 96 is the sane choice; W=64 is equally fast at 7.5 GiB.
 
-**Conclusion: decode I/O is done.** Bytes, syscalls and hit rate have all been pushed until changing
-them no longer changes the clock. The remaining gap to 20 tok/s is entirely compute — §9 shows where.
+**Conclusion: the decode I/O volume levers are exhausted.** Bytes, syscalls and hit rate have all
+been pushed until changing them no longer changes the clock. But I/O still occupies ~44 ms of the
+199 ms token as `MAP_CUSTOM1/2` graph nodes (§9) — that is a *placement* problem, not a volume one:
+the remaining reads need to be hidden behind compute, which is what lookahead already starts doing.
+The gap to 20 tok/s is in compute and in that hiding, not in the byte budget.
 
 ## 5. LES repack
 
@@ -182,6 +185,7 @@ LES knobs (env, from omni `llama-moe-slot.cpp`):
 | `LLAMA_MOE_MATMUL_SPLIT` | overlap compute of hit experts with miss loads |
 | `LLAMA_MOE_SWEEP` | dump the real expert set of every layer and step (used to derive §4) |
 | `LLAMA_MOE_EXPERT_HIST` | dump a `(40 x 256)` uint64 routing histogram for the run |
+| `GGML_OP_PROFILE` | per-op wall clock + node-barrier total, printed at exit (§9) |
 
 `LLAMA_MOE_SWEEP` writes `L<layer> E:<ids> P:<ids>` per step; `LLAMA_MOE_EXPERT_HIST` writes
 `EXPH`, layer count, expert count, then the counts as little-endian uint64. Both were added for the
@@ -254,44 +258,68 @@ Each entry is a hypothesis that was implemented and measured, not a guess.
 
 | Hypothesis | Result |
 |---|---|
+| The 18.6% libgomp share is barrier overhead worth attacking | **No.** Barrier = 3.9% of the token (1935 / 49725 ms), and the primitive costs 0.39 µs. The perf share is spinning threads sampled while other threads work. `OMP_WAIT_POLICY=active` + `GOMP_SPINCOUNT=3e8` measured 192.5 ms vs a 190.8 ms baseline, i.e. nothing. |
 | Reorder experts inside each layer file so co-requested ones are adjacent, and permute `ffn_gate_inp` rows with them, so `merge-scan` can coalesce | **Prediction 2.39 avg_run, measured 1.05.** The model stays bit-identical (output md5 unchanged), so the transformation is sound, but the merge input is the **miss** set, not the request set, and steady state has only 0.85 misses per layer. No adjacency exists to exploit. Reverted. |
 | A bigger decode window cuts decode time by cutting bytes | **Not measurably.** W=96 removes 21% of misses and bytes; gen time stays inside the 10% noise band. Bytes are not what costs the 200 ms. |
 | Partition `MUL_MAT_ID` by **expert** instead of by column block, so each of 8 threads owns one expert and computes all 512 columns | **No effect.** 211.38 ms/token vs 211.35 baseline. The MoE kernel is bound by its inner dequant + `vmadot` stream, not by GEMM invocation count or throwaway `b_col` staging. Reverted. |
 | Vectorize `ssm_conv` inner loop with `vlse32` strided column loads (4 taps × VFMACC) | **Negative.** 261.36 ms/token vs 214.74. The 16-byte-strided gather costs more than the scalar 4-tap MACs it replaces. Reverted. |
-| `INNER_BLK_LOOP754` (33.6% of decode) is the Q6_K LM head, the model's only Q6_K tensor | **False.** In prefill the same symbol drops to 16.0% while `ssm_conv` rises to 32.9%, so it is the MoE expert kernel's inner loop, and it scales with expert work not vocabulary. |
+| `INNER_BLK_LOOP754` (33.6% of decode) is the Q6_K LM head, the model's only Q6_K tensor | **False.** In prefill the same symbol drops to 16.0% while `ssm_conv` rises to 32.9%, so it does not scale with vocabulary. The op-level budget (§9) then pinned it down: it is the IME2 Q4_0/Q6_K GEMM inner loop in general, and dense `MUL_MAT` (33%) is most of it while routed `MUL_MAT_ID` is 13%. |
 | TCM staging accelerates B=1 expert GEMM | **Unreachable.** `/dev/tcm_sync_mem` missing ⇒ `tcm_buffer == nullptr`; the fast path also demands `valid_ep_count == n_as`, false at 8-of-64. |
 | Leaving `LLAMA_MOE_DECODE_WINDOW` unset lets the engine pick a sane window from the bank | **False.** Unset disables the cache: `hit=0`, 540 MiB/token, 2.3–2.4 tok/s. |
 | Lowering `-t` to reduce OpenMP barrier cost | **Crash.** `ggml_backend_cpu_riscv64_spacemit_set_numa_thread_affinity` aborts on any thread count other than 8, because the prefer-core mask is `0xff00`. |
 | Monolithic Q4_0 resident decode | Impossible on 15 GiB (19.7 GB file); never run. |
 
-## 9. Decode profile, B=1 real weights
+## 9. Where the token actually goes (op-level budget)
 
-`perf record -F 500`, window 64 + lookahead, 120 tokens.
+Perf symbol attribution was misleading for this workload, because the IME2 GEMM inner loop and the
+SSM kernels get inlined into shared symbols. The honest budget comes from timing each graph node on
+thread 0 (`GGML_OP_PROFILE=1`, added in `ggml_graph_compute_thread`).
 
-| Symbol | Share | What it is |
+250 tokens, window 64 + lookahead, real I/O, 8 threads, total 49724.7 ms = **199 ms/token**:
+
+| Op | calls/token | ms/token | share | µs/call |
+|---|---|---|---|---|
+| `MUL_MAT` (dense) | 431 | **66.2** | **33.3%** | 153.5 |
+| `MAP_CUSTOM2` (LES install, lookahead) | 39 | **34.0** | **17.1%** | 874 |
+| `MUL_MAT_ID` (routed experts) | 120 | **26.4** | **13.3%** | 218.8 |
+| `GATED_DELTA_NET` | 30 | 16.4 | 8.3% | 545.8 |
+| `SSM_CONV` | 30 | 14.8 | 7.4% | 491.5 |
+| `MAP_CUSTOM1` (LES install, sync) | 1.3 | 9.8 | 4.9% | **7435** |
+| `CPY` | 120 | 6.6 | 3.3% | 54.6 |
+| `GET_ROWS` | 163 | 5.5 | 2.8% | 34.1 |
+| `UNARY` | 171 | 3.3 | 1.7% | 19.3 |
+| `ARGSORT` | 79 | 2.0 | 1.0% | 25.3 |
+| `CONCAT` | 30 | 1.7 | 0.9% | 57.4 |
+| `RMS_NORM` | 192 | 1.0 | 0.5% | 5.4 |
+| `FLASH_ATTN_EXT` | 10 | 1.1 | 0.5% | 106.2 |
+| **node barriers** | ~600 | **7.7** | **3.9%** | — |
+
+Three corrections to the earlier perf reading:
+
+1. **Barriers are 3.9%, not 18.6%.** A spin barrier on this board costs **0.39 µs** (microbenchmark,
+   8 threads, 100k iterations), and the measured node-barrier total is 1935 ms of 49725 ms. Perf
+   attributed 18.6% to libgomp because a spinning thread still gets sampled — that is waiting time
+   belonging to other threads' work, not barrier overhead. `OMP_WAIT_POLICY` and `GOMP_SPINCOUNT`
+   were swept and stayed inside the noise band, consistent with a barrier that is already cheap.
+2. **`INNER_BLK_LOOP754` is the IME2 Q4_0 GEMM inner loop in general, not the routed-expert kernel.**
+   Dense `MUL_MAT` is 33% and routed `MUL_MAT_ID` is 13%, so the symbol is mostly dense work.
+3. **The routed experts are not the main cost.** They are 13%; the dense core is 33%.
+
+### Why the dense 33% is close to irreducible
+
+The dense core is 1.595 GB, of which `token_embd` (0.417 GB) is touched one row at a time. The
+remaining ~1.18 GB is streamed once per token by the dense matmuls. 66.2 ms for ~1.18 GB is
+**≈ 18 GB/s effective, against a 24–27 GB/s measured DRAM stream** — so dense `MUL_MAT` is a
+bandwidth problem, and the only lever left there is reading fewer bytes.
+
+### Where the real headroom is
+
+| Target | ms/token | Note |
 |---|---|---|
-| `INNER_BLK_LOOP754` | **33.6%** | IME2 expert kernel inner loop (Q4_0 dequant + `smt.vmadot`) |
-| `gemm_kernel_i8i8_m1` | **12.3%** | the m=1 GEMM itself |
-| libgomp (3 barrier addrs) | **18.6%** | thread synchronisation, 9.4 + 4.8 + 4.5 |
-| `ggml_compute_forward_ssm_conv` | 7.9% | scalar SSM conv, generic path |
-| `ggml_vec_dot_f32` | 7.0% | generic F32 dot |
-| `memcpy_main_loop34` | 3.3% | slot / tensor copies |
-| `ggml_compute_forward_gated_delta_net` | 2.8% | generic path |
-
-MoE ≈ 46%, non-MoE generic RVV ≈ 18%, synchronisation ≈ 19%. Synchronisation outweighs the GEMM
-itself, which is the structural cost of running 320 small `MUL_MAT_ID` ops per token on 8 threads.
-
-With §4 closing every I/O lever, this table is the whole remaining budget. In descending order of
-what is actually recoverable:
-
-1. **Barriers, 18.6%** — three distinct barrier sites for 320 tiny GEMMs. Any win here is pure
-   schedule, no numerics.
-2. **`INNER_BLK_LOOP754`, 33.6%** — five `vsetvli` changes per block in the dequant stream plus
-   `smt.vpack`/`smt.vmadot`. Real but requires the IME2 block layout to be revisited, not just a
-   flag; `block_q4_0x32x256` already fixes the layout, so the cost is the per-block conversion.
-3. **SSM path, 18%** — `ssm_conv` + `vec_dot_f32` + `gated_delta_net` are all generic RVV with no
-   IME2 use. Note that vectorising `ssm_conv` naively made it slower (§8), so this needs a
-   contiguous-access formulation rather than a transpose-and-gather one.
+| `GATED_DELTA_NET` + `SSM_CONV` | **31.2** | 546 and 492 µs per call for 30 calls each. A 4-tap conv over 8192 channels should not cost 492 µs; this is generic RVV with no IME2 use. Biggest recoverable block. |
+| LES install nodes (`MAP_CUSTOM1/2`) | **43.8** | Real expert I/O (`pread`) surfaced as graph nodes. Already overlapped partly by lookahead; fully hiding it is the §4 problem that is closed. |
+| Node barriers | 7.7 | Ceiling is ~4% of the token even if driven to zero. |
+| Dense `MUL_MAT` | 66.2 | Bandwidth-bound; needs fewer bytes, not a better kernel. |
 
 Prefill profile (512-token ubatch) for contrast:
 
@@ -305,7 +333,9 @@ Prefill profile (512-token ubatch) for contrast:
 | `ggml_compute_forward_gated_delta_net` | 4.2% |
 | `repack_q6_k_to_q8_0_32_bl_ref` | 3.3% |
 
-Prefill's top cost is the scalar SSM conv, not the MoE kernels. Any prefill work starts there.
+Prefill's top cost is the scalar SSM conv, and prefill runs it over 512 rows instead of 1 — the same
+unoptimised kernel that costs 15 ms/token in decode costs a third of prefill. Any SSM work pays
+twice.
 
 ## 10. DSpark: blocked, not slow
 
