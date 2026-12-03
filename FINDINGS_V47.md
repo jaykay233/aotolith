@@ -1236,3 +1236,144 @@ the profiled ops alone are 433 ms per round (`MUL_MAT` 93 ms, `MUL_MAT_ID` 54 ms
 which adds another ~320 ms on the critical path. The measured aggregate useful traffic is
 about 4.3 GB/s against roughly 25 GB/s of DRAM plus NVMe, so the shortfall is spread across
 a serial chain of small phases rather than concentrated in one kernel that can be fixed.
+
+## 20. SSM conv: both ways of avoiding the strided side are slower
+
+`SSM_CONV` costs 30.8 s of the 10k prefill, 7.6%, while doing 8.4 GMAC. The kernel from
+§13.2 gathers the four taps across rows with `vlse32`, stride `ncs` = 34 KB at `n_t` = 8511,
+so every tap load takes one element out of a fresh cache line. It looked like the obvious
+thing to fix: the convolution is per row, so visiting rows outer and tokens inner turns the
+four taps into four overlapping contiguous loads on the same line.
+
+Two orderings were built and both were slower.
+
+| variant | `SSM_CONV`, 10k | vs baseline |
+|---|---|---|
+| cross-row gather (baseline, §13.2) | 30.8 s | — |
+| rows outer, all tokens per row | 52.3 s | 1.7x slower |
+| token block of 32 outer, rows inner | 55.7 s | 1.8x slower |
+
+The reason is that the operands are transposed relative to each other: `src0` is
+`{ncs, d_inner}` with the token axis contiguous, `dst` is `{d_inner, n_t}` with the row axis
+contiguous. Only one side can be contiguous, so removing the strided load just moves the
+strided access to the store. The second variant was an attempt to make the stores cheap by
+landing 16 consecutive rows in the same 64-byte line while it is still in L1, and it did not
+recover anything either.
+
+Keeping the gather also keeps what the current kernel is good at: it is bit-exact against the
+generic loop by construction (tap order per lane, `-ffp-contract=off`), which the reorderings
+had to preserve as well. Reverted, and the comment in `ssm_conv_rvv.cpp` records the two
+attempts so they are not rebuilt.
+
+## 21. `ggml_vec_mad_f16` was fully scalar on this target
+
+`GGML_F16_VEC` is defined only for x86 and ARM in `simd-mappings.h`. The RISC-V block defines
+`GGML_SIMD` and nothing else, so `ggml_vec_mad_f16` compiled to `np = 0` followed by the
+scalar tail:
+
+    y[i] = fp16(f32(y[i]) + f32(x[i]) * v);
+
+That matters because flash attention calls it once per key with `n = DV` to accumulate
+`VKQ += v * exp(s - M)`, and `ggml_vec_dot_f16` — the QK half — does have an RVV path with
+`vfwmacc` and an ordered `vfredusum`. Half the attention inner loop was therefore running at
+one element per iteration.
+
+A widening f32 vector form was added: `vle16` both operands, `vfwcvt` to f32, `vfmul_vf`,
+`vfadd_vv`, `vfncvt` back, `vse16`. It lives in `ssm_conv_rvv.cpp` because that one file is
+built with `-ffp-contract=off`, which is what keeps the multiply and the add as two separate
+rounded operations, exactly as in the scalar tail.
+
+Standalone A/B on the board, `n = 256`, `scripts/mad_f16_bench.cpp`:
+
+| form | ns/call | elem/ns |
+|---|---|---|
+| scalar tail | 1515.3 | 0.17 |
+| widening RVV | **129.3** | **1.98** |
+
+11.7x, and byte-identical over 64 different scales (`byte-identical: yes`). gcc does not
+auto-vectorise the tail: the same file compiles to 18 `vfwcvt` sites but the call to the new
+kernel is present in `ops.cpp.o`, and the measured gap is real.
+
+At 10k this does not show up in the `FLASH_ATTN_EXT` total, because that path is the tiled one
+(§22) and it never calls this function. It is on the decode path: at `neq1 == 1` with a long
+KV cache, `use_split_kv_path` sends the op to `_one_chunk`, which calls `ggml_vec_mad_f16` per
+key.
+
+## 22. Tiled flash attention is 65% packing, and the mask conversion is 6.3x of it
+
+`FLASH_ATTN_EXT` is 137.8 s of the 408 s 10k prefill, 33.8%, the largest single op. The op is
+dispatched to `ggml_compute_forward_flash_attn_ext_tiled` whenever `neq1 >= Q_TILE` and
+`Q_TILE = KV_TILE = 64`; the probe that reported `neq1 = 2` in §21 was inside `_one_chunk`
+and only saw the small-batch calls.
+
+At 8511 tokens the causal attention is about 297 GMAC, and 137.8 s puts it at 2.17 GMAC/s
+against roughly 43 GMAC/s for f32 vector work — a 20x gap that the GEMMs do not explain.
+Instrumenting each section with `clock_gettime` (RD-cycle traps in user mode here) at 4k,
+summed over 8 threads, `GGML_FA_SECTIONS=1`:
+
+| section | thread-seconds | share | per tile |
+|---|---|---|---|
+| mask conversion | 99.7 | 26.9% | 118 us |
+| K transpose repack | 95.1 | 25.7% | 113 us |
+| QK gemm | 86.0 | 23.2% | 102 us |
+| softmax | 22.8 | 6.2% | 27 us |
+| V pack | 24.0 | 6.5% | 28 us |
+| PV gemm | 43.0 | 11.6% | 51 us |
+
+The two `simd_gemm` calls are 129 s and run at 5.7 and 11.0 MAC/cycle, so they are near the
+ceiling and there is nothing to win there. The other 241 s is fp16 to fp32 conversion written
+as scalar loops.
+
+### 22.1 The mask conversion: skip the tile before converting it
+
+The mask loop converts and stores every tile before checking whether it can be skipped, and
+for causal attention about half the tiles are fully masked. `fa_mask_tile` scans the F16 tile
+with a vector compare for any entry that is not `-inf` and only widens, scales and stores when
+it will be used.
+
+| | mask, thread-seconds | per tile |
+|---|---|---|
+| scalar | 99.7 | 118 us |
+| `fa_mask_tile` | **15.9** | 19 us |
+
+6.3x, reproduced twice (15.9 and 15.9). Pure conversion plus one rounded multiply, so the
+bytes are identical.
+
+### 22.2 What did not work: vectorising the K transpose
+
+The K repack writes `K_f32[dk*64 + tk]`, so with `tk` varying per vector the destination
+stride is `KV_TILE_SZ*4 = 256` bytes: one `vsse32` lands every lane on a different cache
+line. Measured 95.1 s scalar against 125.1 s vectorised, so the scatter costs more than the
+per-element scalar store it replaced. The section is also noisy — the scalar code measured
+95.1, 125.1 and 132.5 s across three runs of the same source, 40% spread — so the honest
+statement is that the vector form is not better, and the spread means a single A/B cannot
+settle it. It was left scalar.
+
+The V pack, by contrast, is a contiguous widening copy and is now vectorised
+(`fa_f16_to_f32_row`): 24.0 to 21.2 s. Only 1.1x, which says `ggml_fp16_to_fp32_row` was
+already close to memory-bound here.
+
+### 22.3 Where that leaves prefill
+
+| build | `FLASH_ATTN_EXT` at 10k | prefill, 4k | prefill, 10k |
+|---|---|---|---|
+| before this round | 137.8 s | 221.8 s | 410.7 s, 20.72 tok/s |
+| mask + V pack vectorised | — | 216.3 s | — |
+
+2.5% at 4k, which is inside the 3-5% run-to-run drift on this board; the section-level
+numbers are the reliable evidence. The K transpose (95-132 s) and the softmax (23 s) remain,
+and the transpose is only fixable by not doing it: transposing Q once per q tile and letting
+the GEMM produce `KQ^T` would cut the transpose traffic 4x, at the cost of a 64x64 transpose
+per KV tile and a restructured loop nest.
+
+### 22.4 Precision
+
+Unchanged, checked after every step above. The reference command, verbatim:
+
+    llama-completion -m les-core-real.gguf --moe-experts experts-q4-real \
+        --moe-slot-bank 640 --mmap -c 2048 -t 8 -n 60 -no-cnv --temp 0 --seed 1 \
+        -p "The capital of France is" 2>/dev/null | md5sum
+
+gives `538a01ea67932df3700293ec90255be0` on the build that carries §20-22. The 120-word
+prefill regression (§15.4 harness, which exercises the tiled FA path with a real mask) is
+`147b86894b03d4e827f938cfa729e182`, unchanged from before this round.
