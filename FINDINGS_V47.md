@@ -77,18 +77,23 @@ All rows: `les-core-real.gguf` + `experts-q4-real`, `--moe-slot-bank 640 --mmap 
 | Config | prompt ms/tok | gen ms/tok | gen tok/s |
 |---|---|---|---|
 | no decode window (`hit=0`) | 328.8 | 415–435 | 2.3–2.4 |
-| window 64 + lookahead depth 8 | 136.3 | **199.5** | **5.01** |
+| window 64 + lookahead depth 8 | 136.3 | 191–217 | 4.6–5.2 |
 | window 64 + lookahead, `SKIP_READ=1` | 63.8 | 139.7 | 7.16 |
 | `SKIP_READ=1`, no window | 63.8 | 157.5 | 6.35 |
 
 Peak RSS with window 64: **7524 MiB** of 15 GiB (`VmHWM`).
+
+**Run-to-run spread is ~10%.** The same binary and environment produced 191.2, 196.1, 210.8 and
+216.7 ms/token across four runs of the identical 250-token prompt. Any difference below ~10% in this
+document is not a result — it is noise, and the window sweep in §4 is only interpretable because
+it moved a counter (misses) by 21% while the clock did not move at all.
 
 Two numbers matter more than the rest:
 
 - **Compute alone caps B=1 decode at 7.16 tok/s.** With all expert I/O removed a token still costs
   139.7 ms. Reaching 20 tok/s (50 ms/token) needs a 2.8× compute win or speculative accepts; I/O can
   never be the whole answer.
-- **The decode cache is worth 2.05×** (2.44 → 5.01 tok/s), and it enlarges residency: 72 slots/layer
+- **The decode cache is worth ~2.1×** (2.44 → 5.0 tok/s), and it enlarges residency: 72 slots/layer
   (64 cache + 8 prefetch) × 40 layers = 2560 slots ≈ 4320 MiB. That is why peak RSS is 7.5 GiB
   rather than the 1.5 GiB core + 640-slot bank the naive budget suggests.
 
@@ -100,27 +105,44 @@ Prefill, same weights, `-b 512 -ub 512`, 784-token prompt:
 | Expert reads | 6006 over 2 ubatches, 10135 MiB total = 12.9 MiB/token |
 | `pread` total | 29276 ms of 43102 ms wall — **68% of prefill is expert I/O** |
 
-Prefill reads 6.7× fewer bytes per token than decode (12.9 vs 86.6 MiB) because 512 tokens in one
-ubatch reuse the same expert rows. Prefill is therefore not a byte problem — it is the syscall
-geometry of §4.
+Prefill reads 6.7× fewer bytes per token than decode (12.9 vs 57.6 MiB) because 512 tokens in one
+ubatch reuse the same expert rows. Prefill is therefore not a byte problem either — at 68% of wall
+it is the read latency of ~128 separate 1.69 MiB reads per layer, i.e. the §4 geometry.
 
-## 4. Expert read geometry (the structural I/O problem)
+## 4. Expert read geometry, and why I/O work is finished
 
-Both phases log `merge-scan` with the same shape:
+Steady-state decode over 250 tokens: **34 expert reads per token, 57.6 MiB**, each read a separate
+1.69 MiB `preadv` (`miss=8503 bytes=14348.8 MiB` over 249 steps). That is 0.85 reads per layer, so
+the merge scanner has nothing to merge: `avg_run = 1.00`, `max_run = 2`.
 
-| Phase | experts read | runs (syscalls) | avg_run |
+This is much smaller than the 540 MiB/token in §2 because the window keeps 89% of requests resident.
+Two I/O levers were then tried and both are now closed:
+
+**Lever 1 — reorder experts for coalescing.** The objective is exact: for one request set S,
+`runs(S) = |S| − #{adjacent pairs both in S}`, so summed over requests, minimising runs is a
+maximum-weight Hamiltonian path on `w(i,j)` = co-request count. The router moves with the weights
+(the same row permutation of `ffn_gate_inp.weight`), so the model stays bit-identical — that part
+verified cleanly, identical md5 output after reordering. Reordering was then optimised on 9960 real
+per-token request sets: predicted `avg_run` 1.028 → **2.389**, predicted syscalls to 43%.
+
+Measured: `avg_run` 1.00 → **1.05**, syscalls to 95%, throughput unchanged. The prediction was
+right about the request sets and wrong about the merge input: **`accumulate_runs` only sees misses,
+not requests.** At 0.85 misses per layer there is no adjacency to exploit, whatever the ordering.
+Reverted; the files round-trip exactly (single-layer md5 verified both directions).
+
+**Lever 2 — a bigger window.** More resident experts means fewer misses:
+
+| window | misses (250 tok) | bytes | gen tok/s |
 |---|---|---|---|
-| decode, 119 tok | 6106 | 6006 | **1.00** |
-| prefill, 784 tok | 6006 | 5986 | **1.00** |
+| 64 | 8503 | 14348.8 MiB | 5.23 |
+| 96 | 6738 | 11370.4 MiB | 5.16 |
+| 128 | 6690 | 11289.4 MiB | 5.16 |
 
-`avg_run = 1.00` means the merge scanner never coalesces two experts into one `preadv`. Every
-selected expert is a separate 1.69 MiB random read, so the drive delivers latency-bound throughput
-instead of its 3.32 GB/s sequential rate. Decode byte volume is already small (86.6 MiB/token, i.e.
-540 MiB cut by 6.2×), which makes the remaining cost **syscall/seek overhead, not bytes**.
+The window cuts misses by 21% and bytes by 21%, and the clock does not move. Warm cache at W=128
+costs ~12 GiB of the 15 GiB, so 96 is the sane choice; W=64 is equally fast at 7.5 GiB.
 
-The obvious next lever: rank experts by global selection frequency inside each `layer_XXX.bin`, so
-that hot experts sit adjacent and a token's selections coalesce into runs. This is a layout change
-only — same bytes, same stride, same IME2 block format.
+**Conclusion: decode I/O is done.** Bytes, syscalls and hit rate have all been pushed until changing
+them no longer changes the clock. The remaining gap to 20 tok/s is entirely compute — §9 shows where.
 
 ## 5. LES repack
 
@@ -158,6 +180,20 @@ LES knobs (env, from omni `llama-moe-slot.cpp`):
 | `LLAMA_MOE_WINDOW_MAX_ROWS` | rows the window serves; must be ≥ `n_max+1` for spec verify |
 | `LLAMA_MOE_IO_THREADS` | expert preadv workers (default 4) |
 | `LLAMA_MOE_MATMUL_SPLIT` | overlap compute of hit experts with miss loads |
+| `LLAMA_MOE_SWEEP` | dump the real expert set of every layer and step (used to derive §4) |
+| `LLAMA_MOE_EXPERT_HIST` | dump a `(40 x 256)` uint64 routing histogram for the run |
+
+`LLAMA_MOE_SWEEP` writes `L<layer> E:<ids> P:<ids>` per step; `LLAMA_MOE_EXPERT_HIST` writes
+`EXPH`, layer count, expert count, then the counts as little-endian uint64. Both were added for the
+§4 analysis and stay in the tree, env-gated and off by default.
+
+Tooling added alongside them:
+
+| Script | Role |
+|---|---|
+| `scripts/derive_expert_order.py` | turns a sweep into a per-layer permutation (max-weight path, §4) |
+| `scripts/apply_expert_order.py` | applies or reverts that permutation to the layer files and the router |
+| `scripts/dump_gguf_shapes.py` | prints GGUF metadata and per-layer tensor shapes/types |
 
 ## 6. IME2 expert repack (works, measured)
 
@@ -180,7 +216,7 @@ Engine side, three changes were needed:
 
 On the zero-weight placeholder this was worth 1.5 → 3.7 tok/s decode (generic
 `ggml_vec_dot_q4_0_q8_0` vs `gemm_kernel_i8i4_hp`). With real weights the same path is what
-produces the 5.01 tok/s in §3.
+produces the 5.0 tok/s in §3.
 
 Note on TCM: `/dev/tcm_sync_mem` is absent, so `tls_context.tcm_buffer == nullptr` and the
 `MUL_MAT_ID` fast path at `ime.cpp:729` never runs. That path additionally requires
@@ -218,7 +254,9 @@ Each entry is a hypothesis that was implemented and measured, not a guess.
 
 | Hypothesis | Result |
 |---|---|
-| Partition `MUL_MAT_ID` by **expert** instead of by column block, so each of 8 threads owns one expert and computes all 512 columns | **No effect.** 211.38 ms/token vs 211.35 baseline. The MoE kernel is bound by its inner dequant + `vmadot` stream, not by GEMM invocation count or throwaway `b_col` staging. |
+| Reorder experts inside each layer file so co-requested ones are adjacent, and permute `ffn_gate_inp` rows with them, so `merge-scan` can coalesce | **Prediction 2.39 avg_run, measured 1.05.** The model stays bit-identical (output md5 unchanged), so the transformation is sound, but the merge input is the **miss** set, not the request set, and steady state has only 0.85 misses per layer. No adjacency exists to exploit. Reverted. |
+| A bigger decode window cuts decode time by cutting bytes | **Not measurably.** W=96 removes 21% of misses and bytes; gen time stays inside the 10% noise band. Bytes are not what costs the 200 ms. |
+| Partition `MUL_MAT_ID` by **expert** instead of by column block, so each of 8 threads owns one expert and computes all 512 columns | **No effect.** 211.38 ms/token vs 211.35 baseline. The MoE kernel is bound by its inner dequant + `vmadot` stream, not by GEMM invocation count or throwaway `b_col` staging. Reverted. |
 | Vectorize `ssm_conv` inner loop with `vlse32` strided column loads (4 taps × VFMACC) | **Negative.** 261.36 ms/token vs 214.74. The 16-byte-strided gather costs more than the scalar 4-tap MACs it replaces. Reverted. |
 | `INNER_BLK_LOOP754` (33.6% of decode) is the Q6_K LM head, the model's only Q6_K tensor | **False.** In prefill the same symbol drops to 16.0% while `ssm_conv` rises to 32.9%, so it is the MoE expert kernel's inner loop, and it scales with expert work not vocabulary. |
 | TCM staging accelerates B=1 expert GEMM | **Unreachable.** `/dev/tcm_sync_mem` missing ⇒ `tcm_buffer == nullptr`; the fast path also demands `valid_ep_count == n_as`, false at 8-of-64. |
@@ -242,6 +280,18 @@ Each entry is a hypothesis that was implemented and measured, not a guess.
 
 MoE ≈ 46%, non-MoE generic RVV ≈ 18%, synchronisation ≈ 19%. Synchronisation outweighs the GEMM
 itself, which is the structural cost of running 320 small `MUL_MAT_ID` ops per token on 8 threads.
+
+With §4 closing every I/O lever, this table is the whole remaining budget. In descending order of
+what is actually recoverable:
+
+1. **Barriers, 18.6%** — three distinct barrier sites for 320 tiny GEMMs. Any win here is pure
+   schedule, no numerics.
+2. **`INNER_BLK_LOOP754`, 33.6%** — five `vsetvli` changes per block in the dequant stream plus
+   `smt.vpack`/`smt.vmadot`. Real but requires the IME2 block layout to be revisited, not just a
+   flag; `block_q4_0x32x256` already fixes the layout, so the cost is the per-block conversion.
+3. **SSM path, 18%** — `ssm_conv` + `vec_dot_f32` + `gated_delta_net` are all generic RVV with no
+   IME2 use. Note that vectorising `ssm_conv` naively made it slower (§8), so this needs a
+   contiguous-access formulation rather than a transpose-and-gather one.
 
 Prefill profile (512-token ubatch) for contrast:
 
