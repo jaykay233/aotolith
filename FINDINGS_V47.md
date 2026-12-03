@@ -924,3 +924,86 @@ The probe's absolute throughput must not be read as the model's rate: at `nk=863
 probe streams 8.8 MB of K per query row and becomes memory-bound at 15.5 GB/s, which
 is why it reports 355 ns/key-row there while the model's own attention, with K reused
 across the query rows in a chunk, measures 21 ns/key-row.
+
+## 17. Decode: the pipeline is wired, and what it can actually reach
+
+### 17.1 DSpark runs, and it is already integrated
+
+`--spec-type draft-dspark -md dspark-real.gguf` with `llama-cli` produces correct text
+(`The capital of France is **Paris**.`) and a real acceptance rate:
+
+    [spec] draft=3 acc=3
+    [spec] draft=3 acc=2
+    [spec] draft=3 acc=2
+
+So the draft head proposes 3 tokens and 2-3 survive, i.e. ~78% acceptance and ~2.67
+emitted per round. No work is needed to wire it up; `server-context.cpp` already sets
+`cparams.ctx_other = ctx_tgt` before creating the draft context.
+
+The `[spec] failed to measure draft model memory` line that appears on every run is not
+an error. It comes from the memory-fit pass, which runs before the target context exists
+and therefore cannot supply `ctx_other`; the exception is caught and only logged, and the
+real draft context is created later with the link in place.
+
+`llama-cli` has to be used rather than `llama-completion`, because `-md`/`--spec-type`
+are registered only for the speculative/server/cli examples, and `llama-cli` rejects
+`-no-cnv` outright ("please use llama-completion instead"). Single-turn mode (`-st`) with
+stdin closed is the working form; without it the CLI spins printing `>` forever (measured:
+219 MB of prompt characters in three minutes).
+
+### 17.2 The locked recipe was not being used
+
+`LLAMA_MOE_DECODE_WINDOW` and `LLAMA_MOE_LOOKAHEAD_PREFETCH` are part of the locked
+setup in the introduction, but the decode runs in this session had neither set, which is
+why an earlier measurement read 2.65 tok/s. All numbers below use the full recipe:
+
+    LLAMA_MOE_IO_THREADS=4
+    LLAMA_MOE_LOOKAHEAD_PREFETCH=1
+    LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH=8
+    LLAMA_MOE_DECODE_WINDOW=64
+
+### 17.3 Measured decode, 4096 context
+
+| configuration | ms/token | tok/s | I/O bytes/token |
+|---|---|---|---|
+| no cache knobs at all | 377.63 | 2.65 | 540 MiB |
+| `DECODE_WINDOW=auto`, bank 640 | 312 | 3.20 | 363 MiB |
+| `DECODE_WINDOW=auto`, bank 1280 | 357 | 2.80 | 354 MiB |
+| **full locked recipe** | **304.61** | **3.28** | **182 MiB** |
+| locked recipe, `MOE_SKIP_READ=1` | 200 | 5.00 | 0 |
+| locked recipe, skip-read, with DSpark | 238 | 4.20 | 0 |
+
+The cache is worth 2.65 -> 3.28, a 24% gain, and it costs nothing numerically: the
+generated 60-token text hashes identically with the window off and on
+(`a5839c5358f3249e49e780dedff4d322` both ways). It is a pure reordering of reads.
+
+Two of the knobs are load-bearing and one is not. `LLAMA_MOE_DECODE_WINDOW=auto` derives
+32 slots per layer from bank 1280, and at 1280 the LRU thrashes (2.80 vs 3.20 at bank
+640), so a bigger window is not a bigger win. The bank itself has no effect at all in
+decode when the window is off: bank 640 and bank 1280 produced byte-identical counters
+(`miss=6223 bytes=10501.3 MiB`), which is the direct evidence that the window, not the
+bank, is what governs decode reuse.
+
+### 17.4 Why 20 tok/s is not reachable in decode either
+
+With all I/O deleted (`MOE_SKIP_READ=1`) the pass still costs 200 ms/token, i.e. 5.0
+tok/s. That is the decode floor, and it is above the 50 ms/token that 20 tok/s needs by
+4x. The 200 ms is the dense core: 1.6 GB of non-expert weights per token, which at 200 ms
+is 8 GB/s of effective bandwidth. Twenty tokens per second would need that same 1.6 GB
+read at 32 GB/s.
+
+Speculative decoding is the only mechanism that can amortise a weight read across tokens,
+and it is not paying off here: with the draft head enabled the compute-only rate is 4.2
+tok/s against 5.0 without it. A 4-token verification batch costs more compute than the
+2.67 tokens it emits, so DSpark converts I/O into compute and compute is the binding
+constraint. Its gross gain on the real (non-skip-read) path is 2.65 -> 3.1 tok/s, and
+with the locked recipe the plain path already reaches 3.28.
+
+For reference, the 2B cleared 20 tok/s at 10k with 1.09 accepted per round and 99.9 ms
+per round. Its Q4_0 footprint was 1265 MB with a 215 MB int8 KV cache, so a round cost
+about 60 ms of bytes on its own. V47's core alone is larger than the 2B's entire working
+set, which is why the same mechanism lands at 3.2 instead of 20.
+
+The honest decode ceiling on this board: 5.0 tok/s if the I/O were free, 3.28 as
+measured with the locked recipe. Both are under the target, and the gap is the per-token
+core read rather than any missing wiring.
