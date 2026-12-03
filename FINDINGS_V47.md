@@ -687,3 +687,101 @@ The kernel was the single largest prefill op and it is now 4.66x faster, and the
 10.9x away. That is the useful part of this result: removing the biggest non-GEMM consumer of prefill
 time barely changes the answer, which confirms §13.1 — the 200 tok/s figure is not reachable by
 shortening any individual op, it needs the 43 seconds to run at the engine's issue rate.
+
+## 15. CONCAT was 13.6% of prefill, and it is not the concat in ops.cpp
+
+The 4k prefill profile after §14 showed `CONCAT` at 25.3 s of 185.8 s, 281 ms per call. A concat
+only copies, and the model's tensors do not add up to 281 ms of copying per call, so the cost had to
+be in the access pattern.
+
+### 15.1 Two wrong turns before the right one
+
+The first patch went into `ggml_compute_forward_concat_any` in `ops.cpp`. It never ran: F32 concat
+dispatches to `ggml_compute_forward_concat_f32`. The second patch went into that one and still never
+ran, because the SpacemiT backend intercepts the op before `ops.cpp` is reached —
+`ggml-cpu/spacemit/ime.cpp` routes `GGML_OP_CONCAT` with `dim == 0` and F32 to
+`spacemit_kernels::rvv::forward_concat<int32_t>`. That symbol is the `forward_concat<int>` row in
+§9's prefill profile, 10.8% then.
+
+The way to tell was not to keep guessing at shapes but to print them. `GGML_CONCAT_DIAG=1` gives
+
+    concat-fast ne0=5 ne1=8192 | s0 ne=(3,8192) nb=(4,12) | s1 ne=(2,8192) nb=(32768,4) | dst nb=(4,20)
+
+`nb10 = 32768` on `src1`: consecutive `i0` are 8 KB apart, so every float read pulls a 64-byte line
+and uses 4 bytes of it. That is a 16× overread on a 134 MB copy, and it is why the scalar loop ran at
+under 1 GB/s.
+
+### 15.2 The fix
+
+`forward_concat` gets a fast path for this shape. With the destination contiguous along dim 0:
+
+| region | mapping | handling |
+|---|---|---|
+| `c < ne00` | `dst[i1*ne0 + c] = src0[i1*ne00 + c]` | one `memcpy` of `ne00` floats per row |
+| `c >= ne00` | `dst[i1*ne0 + ne00 + r] = src1[r*ne11 + i1]` | 4×4 tiled transpose |
+
+The tile puts four contiguous floats on each side of every access instead of one. Threads split over
+tiles, so each thread writes whole destination columns and no two threads share a cache line. A copy
+performs no arithmetic, so nothing here can change a result.
+
+### 15.3 The bug that a unit test passed
+
+The first version wrote
+
+    t0[0]=a0; t0[1]=a1; t0[2]=a2; t0[3]=a3;   // identity, not a transpose
+
+`t0` walks the destination along `r`, so it must take one element from each *source row* at a fixed
+column, not four columns of one source row. The standalone C test of the same code passed because I
+wrote the correct form there, and the `ne10=2` shape that decode uses never reaches the 4×4 tile
+(it has fewer rows than the tile), so only the scalar tail ran and it was right.
+
+What found it was an in-kernel self-check, gated by `GGML_CONCAT_CHECK=1`, that recomputes the
+concat from the generic addressing after a barrier and compares byte for byte:
+
+    concat-check BAD 24524/65536 first=4 shape ne0=8 ne1=8192 ne00=3 ne10=5 ...
+
+Without the barrier the check reported `bad=0` on a shape that was wrong, because it was reading the
+destination while other threads were still writing it. After the fix every shape reports `OK` and the
+generated text returns to `538a01ea67932df3700293ec90255be0`, twice.
+
+### 15.4 Measured
+
+4k prefill, `ub 4096`, same weights:
+
+| | `CONCAT` | op-profile total | ms/token | tok/s |
+|---|---|---|---|---|
+| generic SSM, generic concat | 25.27 s (13.6%) | 185.5 s | 57.06 | 17.53 |
+| RVV SSM, generic concat | 25.71 s (13.8%) | 185.9 s | 45.23 | 22.11 |
+| RVV SSM, tiled concat | **7.10 s (4.3%)** | **164.7 s** | **40.05** | **24.97** |
+
+`CONCAT` 3.6×, and 11.4% off prefill wall time on its own.
+
+10k prefill, `ub 10240`, all three runs on the same workload (`miss=8903 bytes=15024 MiB`):
+
+| | ms/token | tok/s | wall | GMAC/s | % of 600 peak |
+|---|---|---|---|---|---|
+| generic | 66.91 | 14.95 | 577.9 s | 44.8 | 7.5% |
+| + RVV SSM | 54.52 | 18.34 | 470.9 s | 55.0 | 9.2% |
+| + tiled concat | **48.35** | **20.68** | **417.6 s** | **62.0** | **10.3%** |
+
++38.4% over the two fixes. The distance to 200 tok/s went from 13.4× to 9.7×.
+
+### 15.5 Where prefill stands
+
+4k prefill after both fixes:
+
+| op | time | share |
+|---|---|---|
+| `MUL_MAT_ID` | 33.14 s | 20.1% |
+| `FLASH_ATTN_EXT` | 30.11 s | 18.3% |
+| `GATED_DELTA_NET` | 29.77 s | 18.1% |
+| `MUL_MAT` | 19.80 s | 12.0% |
+| `SSM_CONV` | 12.94 s | 7.9% |
+| `CONCAT` | 7.10 s | 4.3% |
+
+The two ops this round removed went from 32.9% + 13.6% to 7.9% + 4.3%. What is left is dominated by
+the GEMMs (`MUL_MAT` + `MUL_MAT_ID`, 32%) and attention (18%), and §13.1 already established that
+200 tok/s asks the GEMMs for 100% of the engine's issue rate. `GATED_DELTA_NET` at 18.1% is the last
+large non-GEMM op, but its inner loop carries a sequential dependency per token (the state matrix is
+updated and immediately re-read by the next token), so it cannot take the same treatment as the two
+above; the ceiling on removing the redundant passes is roughly half its 18%.
