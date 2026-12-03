@@ -608,3 +608,82 @@ The fix follows from the instruction mix rather than from the source. `vfredosum
 `vfadd.vv` accumulate each lane over its four taps in tap order, so it is both bit-exact and free of
 the reduction chain. That is the next attempt, and it has to be written with intrinsics
 (`__riscv_vfmul` then `__riscv_vfadd`) precisely because intrinsics cannot contract.
+
+## 14. Cross-row RVV SSM conv: 4.66x on the kernel, bit-exact, and it holds in prefill
+
+§13.2 ended with the diagnosis that the generic loop's `vfredosum` is a serial four-deep chain per
+row, and with the conclusion that the right fix is to vectorise across rows rather than across taps.
+That kernel is now in `spacemit/ssm_conv_rvv.cpp` and dispatched from
+`ggml_compute_forward_ssm_conv_f32` for `nc == 4`.
+
+### 14.1 Why it is bit-exact by construction
+
+Lane `j` owns row `j`. It computes `p0..p3`, one rounded multiply per tap, then adds them with three
+rounded adds in tap order. Nothing is reduced across lanes, so the tap order that the generic loop
+implements survives exactly.
+
+The multiply and the add have to stay separate instructions. Writing the same source without care
+lets gcc contract `a*b + c` into `fma`, which rounds once instead of twice, and that is the whole
+difference recorded in §13.2. So `ssm_conv_rvv.cpp` is compiled with `-ffp-contract=off`, set through
+`set_source_files_properties` for that one file. Applying the flag to `ops.cpp` would change every
+other operator in it; applying it through `__attribute__((optimize(...)))` does nothing at all, which
+§13.2 measured.
+
+The built kernel is, instruction for instruction:
+
+    8 x vlse32.v   gather one tap across rows, stride ncs / 4
+    4 x vfmul.vv
+    3 x vfadd.vv
+    1 x vse32.v
+
+No `vfmacc`, no `vfredosum`. Two runs produce md5 `538a01ea67932df3700293ec90255be0`, the same
+reference hash the generic build produces.
+
+### 14.2 Decode, interleaved A/B
+
+Run-to-run drift on this board is larger than the effect, so the two builds were alternated twice
+rather than measured once each:
+
+| rep | build | `SSM_CONV` | op-profile total | ms/token | tok/s |
+|---|---|---|---|---|---|
+| 1 | generic | 502.7 µs | 28913.8 ms | 228.03 | 4.39 |
+| 1 | RVV rows | **107.9 µs** | 26946.8 ms | 212.40 | 4.71 |
+| 2 | generic | 502.2 µs | 28654.5 ms | 225.12 | 4.44 |
+| 2 | RVV rows | **107.7 µs** | 27424.3 ms | 216.23 | 4.62 |
+
+Kernel 4.66x, end to end 5.5%. `SSM_CONV` falls from 14.8 ms/token to 4.0 ms/token, so the 11.8 ms
+of kernel time saved and the 12.3 ms/token of wall time saved agree.
+
+The absolute ms/token here is ~226 and not §3's 192, because the board was running hotter during this
+session. That is why the pair is interleaved: only the ratio is meaningful.
+
+### 14.3 Prefill, 10k, identical workload
+
+    prefill #2 tok=8637 used=8 layers=40 unique/l=223 miss=8903 hit=0 pack=40/40 nth=8
+    pread_wall=15215ms bytes=15024MiB par=7.91
+
+Identical to the run before the patch (`pread_wall=15390ms bytes=15024MiB par=7.92`), so the comparison
+is clean:
+
+| 10k prefill | ms/token | tok/s | wall |
+|---|---|---|---|
+| generic | 66.91 | 14.95 | 577.9 s |
+| RVV rows | **54.52** | **18.34** | **470.9 s** |
+
+**18.5% of prefill wall time, 107 s, for a 12.4 ms/token saving.** The per-token saving nearly matches
+decode's 11.8 ms, which makes sense: the op is per-row finite work and the row count per token does
+not change between the two modes.
+
+### 14.4 What this does and does not move
+
+| | before | after |
+|---|---|---|
+| 10k prefill | 14.95 tok/s | 18.34 tok/s |
+| 10k prefill, GMAC/s | 44.8 | **55.0** |
+| share of the 600 GMAC/s IME2 peak | 7.5% | **9.2%** |
+| distance to 200 tok/s | 13.4x | **10.9x** |
+
+The kernel was the single largest prefill op and it is now 4.66x faster, and the target is still
+10.9x away. That is the useful part of this result: removing the biggest non-GEMM consumer of prefill
+time barely changes the answer, which confirms §13.1 — the 200 tok/s figure is not reachable by
+shortening any individual op, it needs the 43 seconds to run at the engine's issue rate.
