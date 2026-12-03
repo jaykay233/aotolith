@@ -1140,3 +1140,99 @@ per round. The barrier alone is 104 ms of that, and it is slack in a serial chai
 recurrent layers, so the target sits below where this graph can go on eight threads even
 with the GEMMs at their bandwidth floor. The honest decode ceiling with the pipeline as it
 stands is about 5 tok/s, and the pad fix is the part of it that was free.
+
+## 19. Decode, second pass: the core count is fixed, and the draft length is a real knob
+
+### 19.1 There is no 16-core escape
+
+`lscpu` reports 16 CPUs and `/sys/devices/system/cpu/online` is `0-15`, but `nproc` is
+**8** and `sched_setaffinity` to cores 8-15 fails with `EINVAL`:
+
+```
+$ taskset -c 0-15 true   -> Invalid argument
+$ taskset -c 8,9 true    -> Invalid argument
+$ taskset -c 6,7  true   -> ok
+```
+
+Cores 0-7 are X100 at 2.2 GHz; cores 8-15 are A100 at 1.8 GHz and are reached only through
+the AI-thread mechanism (`/proc/set_ai_thread`, which the backend writes from
+`set_numa_thread_affinity` when the calling CPU is outside `cpu_mask = 0xff00`). The kernel
+does not schedule ordinary threads there.
+
+So `-t 8` is the ceiling, not a conservative choice. Every thread-count idea above 8 is
+dead on arrival: prefill cannot be given twice the threads, and decode cannot be given a
+second batch of cores. This also means the 747 GMAC/s that the matrix engine plus the f32
+unit can reach is the whole machine, not half of it.
+
+`SPACEMIT_DISABLE_TCM=1` stays mandatory: with TCM on, `alloc_chunk: open(/dev/tcm_sync_mem)
+failed` sends `init_barrier` to the heap, and decode hangs in `futex_do_wait`. The cost of
+that is that `use_tcm` is false, so the affinity block is skipped and nothing is pinned.
+Pinning explicitly changes nothing because the allowed set is already those 8 cores.
+
+### 19.2 `LLAMA_MOE_WINDOW_MAX_ROWS` gives hits and is still slower
+
+`src/llama-moe-slot.cpp:1160` gates the decode cache on batch width, defaulting
+`window_max_rows` to 1 with the log line `窗口覆盖批宽 1..1（只服务单 token decode）`. A
+speculative verification step always presents `tok >= 2`, so **every** verification step
+bypassed the cache. Measured `hit=0` on all 40 layers, across configurations, while 4320
+MiB of cache sat unused.
+
+Setting `LLAMA_MOE_WINDOW_MAX_ROWS=4` does make the cache serve those steps, and it does
+produce hits -- 1442 against 0 -- but generation falls:
+
+| config | hits | tokens/s |
+|---|---|---|
+| `D=3`, rows=1 | 0 | 4.5 |
+| `D=3`, rows=4 | 1442 | 3.0 |
+| `D=10`, rows=1 | 0 | 5.2 |
+| `D=10`, rows=9 | 298 | 3.6 |
+| `D=6`, rows=4 | 298 | 3.5 |
+
+The cache hit saves an expert read, but the per-step bookkeeping and the contended window
+cost more than the read it avoids. Falsified: **more cache hits do not mean more tokens per
+second here.** Left at the default.
+
+### 19.3 The draft length is the best knob found
+
+Sweeping `--spec-draft-n-max` with everything else locked (bank 640, window 64, prefetch on,
+`-t 8`, `-n 96`):
+
+| draft max | tokens/s |
+|---|---|
+| 2 | 3.5 |
+| 3 | 4.4, 4.5 |
+| 6 | 4.1 |
+| 10 | 5.4, 5.8 |
+| 16 | 3.1 |
+| 24 | 3.1 |
+
+The curve is not monotone -- 6 is worse than 3, and 16/24 collapse -- but the best point is
+clearly 10, at 5.4-5.8 tok/s against 4.4-4.5 at the default 3, about +25%. Output text is
+unchanged: `The capital of France is **Paris**.`
+
+`LLAMA_MOE_IO_THREADS` has no effect beyond 4: 2 gives 5.3, 4 gives 5.8, 6 gives 5.8, 8
+gives 5.7. `--moe-slot-bank 1280` instead of 640 gives 5.1, i.e. nothing; the misses are
+still 100% because 1120 distinct experts per step cannot fit in 1280 slots with any
+temporal locality.
+
+Why a longer draft helps: each round streams the draft model once per drafted token and the
+target model once for all of them. The draft is `dflash`, 5 blocks, 2048 wide, dense, 230 MB
+-- so at `D=10` the draft accounts for 2.3 GB of dense traffic per round against the
+target's 1.6 GB. Pushing `D` further makes the draft the dominant reader without buying
+proportional acceptance, which is where 16 and 24 fall off.
+
+### 19.4 Where decode stands
+
+| configuration | tokens/s |
+|---|---|
+| before this work (D=3, pad unfixed) | 3.2 |
+| pad fast path, D=3 | 4.4-4.5 |
+| pad fast path, D=10 | 5.4-5.8 |
+
+That is +81% over where the pipeline sat, with identical output text. 20 tok/s is still not
+in reach: at 5.8 tok/s a round takes about 1.7 s and would have to take about 350 ms, and
+the profiled ops alone are 433 ms per round (`MUL_MAT` 93 ms, `MUL_MAT_ID` 54 ms,
+`GATED_DELTA_NET` 29 ms, `PAD` 16 ms, `CPY` 21 ms, barrier 89 ms) before any expert I/O,
+which adds another ~320 ms on the critical path. The measured aggregate useful traffic is
+about 4.3 GB/s against roughly 25 GB/s of DRAM plus NVMe, so the shortfall is spread across
+a serial chain of small phases rather than concentrated in one kernel that can be fixed.
