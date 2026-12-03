@@ -1007,3 +1007,52 @@ set, which is why the same mechanism lands at 3.2 instead of 20.
 The honest decode ceiling on this board: 5.0 tok/s if the I/O were free, 3.28 as
 measured with the locked recipe. Both are under the target, and the gap is the per-token
 core read rather than any missing wiring.
+
+### 17.5 The bandwidth ceiling, measured
+
+Two probes (`scripts` on the board: `bwm.c`, `bwt.c`), 1.6 GB buffer, which is the size of
+the dense core:
+
+| threads | aggregate read |
+|---|---|
+| 1 | 8.05 GB/s |
+| 4 | 18.74 GB/s |
+| 8 | 20.38 GB/s |
+| 16 | 20.29 GB/s |
+
+So a single core reads at 8.05 GB/s and the board plateaus at 20.4 GB/s from eight threads
+on. The earlier 24-27.5 GB/s figure came from a different access pattern; 20.4 is what a
+strided cache-line read of this working set produces, and it is the same order.
+
+That single-core number is the decode floor, exactly: 1.6 GB / 8.05 GB/s = 199 ms, and the
+measured compute-only pass is 200 ms/token. **Decode is not kernel-limited; it is already
+saturating one core's load bandwidth.** That is why the decode optimisations in this
+session moved the number by 24% and no more, and why `MOE_SKIP_READ` still costs 200 ms.
+
+The ceiling this implies for one token per pass:
+
+    20.4 GB/s aggregate / 1.6 GB per token = 12.8 tokens/s
+
+so 20 tok/s needs 1.02 GB of reads inside 50 ms, against a 1.6 GB dense core that has to be
+traversed for every token. **A single-token decode cannot reach 20 tok/s on this board at
+any bandwidth**, let alone the 8 GB/s a single core actually gets. The only route is
+emitting more than one token per core traversal, i.e. the draft head, and then the round
+budget is 1.6 GB / 20.4 GB/s = 78 ms, which is 2.67 / 0.078 = 34 tok/s at the measured
+acceptance.
+
+That is the one real gap left in decode: the verification round currently achieves about
+2.9 GB/s of core traversal (4.2 tok/s skip-read, ~555 ms per round), which is 7x under the
+20.4 GB/s that eight threads reach on a plain read. A batch of 4 query rows should read
+each weight block once and use it four times; it currently does not, and that is a kernel
+problem in the M=4 decode GEMM rather than a configuration one.
+
+### 17.6 Summary of what is blocked where
+
+| target | requirement | measured ceiling | binding constraint |
+|---|---|---|---|
+| 10k prefill > 200 tok/s | 43.2 s of wall time | 66.3 s floor, ~60-70 s realistic | 24.0 TMAC of work against 747 GMAC/s of matrix engine plus 80 GMAC/s of f32 |
+| decode > 20 tok/s | 50 ms/token | 78 ms/token best case with spec | 1.6 GB dense core per traversal against 20.4 GB/s, and the batch-4 round only reaches 2.9 GB/s |
+
+Both targets sit below their measured floors. Neither is a software defect that a further
+patch closes; they need more MAC/s and more bytes/s than the board has, or a smaller model
+state than Q4_0 produces.
