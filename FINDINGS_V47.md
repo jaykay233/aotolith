@@ -340,12 +340,16 @@ Four causes were eliminated by measurement:
 | Thread spawn / dispatch | persistent-thread benchmark | spawn excluded, 3.1 µs |
 
 What is left is that each load misses and the `sumf` dependency chain plus the runtime-valued `nc`
-prevent the 8 loads per row from overlapping — 100 cycles per MAC is one DRAM latency per load. The
-correct fix is therefore **software prefetching across `i1`, or restructuring to 4 independent
-accumulators so the loads pipeline**, not a wider vector type.
+prevent the 8 loads per row from overlapping — 100 cycles per MAC is one DRAM latency per load.
 
-This is exactly why the earlier `vlse32` rewrite regressed (§8): it widened the vector while leaving
-the memory behaviour alone. Any SSM work has to move the memory access pattern first.
+That diagnosis pointed at two rewrites: software prefetch across `i1`, and splitting the row into
+independent accumulator chains. Both were built and measured, and the answer is more specific than
+the prediction. §12 has the numbers: prefetching and multi-accumulator interleaving leave the kernel
+at 502 µs, and the only change that moves it is unrolling the four taps to a compile-time bound,
+which drops it to 321 µs and changes the summation order.
+
+This is also why the earlier `vlse32` rewrite regressed (§8): it widened the vector while leaving
+the memory behaviour alone.
 
 ### Where the real headroom is
 
@@ -430,3 +434,94 @@ Layer 0 (recurrent), shapes as `(ne0, ne1)`:
 
 The shared-expert FFN is narrow (512 vs the 2048 hidden), so it is 0.155 GB total and stays resident;
 it is not a plausible place to find time.
+
+## 12. The SSM row loop: three rewrites, one that is faster
+
+§9 left a prediction that prefetching across `i1` or running four accumulators would recover the
+missing time in `ggml_compute_forward_ssm_conv_f32`. Three versions of the row loop were built on the
+board and measured with `GGML_OP_PROFILE=1`. Kernel cost per call is the reliable signal; end-to-end
+per-token latency on this board drifts ±10% between identical runs, which is larger than the effect
+being chased (see §12.3).
+
+Runtime geometry is fixed at `nc=4 ncs=5 nr=8192 ir=1024`, so each thread owns 1024 rows and each row
+is a four-tap dot product with a stride of five floats.
+
+### 12.1 The three versions
+
+| Version | Statement order per row | `SSM_CONV` µs/call | Bit-exact |
+|---|---|---|---|
+| Generic loop (baseline) | `sumf += s[i0]*c[i0]`, `i0 < nc` at runtime | **501.8** | reference |
+| Four rows interleaved, inner loop still `i0 < nc` | unchanged, rows interleaved | 524.1 | **yes** |
+| Four taps unrolled to a literal bound, four rows in flight | unchanged, rows interleaved | **321.5 – 323.5** | **no** |
+| Cross-`i1` software prefetch added to the interleaved version | unchanged | 502 (no change) | yes |
+
+The interleaved-but-rolled version is bit-exact and buys nothing: with `nc` a runtime value the inner
+loop stays rolled, so the four loads of a row still issue one per loop iteration and the four
+accumulator chains never get independent work in flight. The compiler emits a serial `fmadd.s` chain
+per row, and there is exactly one such chain per row whether the rows are interleaved or not.
+
+Unrolling the taps to a literal bound is what changes the instruction schedule. With no loop overhead
+and no runtime trip count, sixteen independent loads are visible to the scheduler and the kernel
+drops to 321 µs, a 1.56× improvement on the op.
+
+### 12.2 Why the fast version cannot be used
+
+The unrolled version does not reproduce the reference output. Both a rolled loop and an unrolled
+literal sequence accumulate `sumf` in the same source order, and gcc at `-O3` with
+`-march=rv64gcv_zfh_zvfh…` and no `-ffast-math` is free to contract and vectorise the unrolled block,
+which performs the four products as a vector with a different reduction. The result differs in the
+last bits, a greedy decode then picks a different token, and from that point the run follows a
+different expert-routing path.
+
+The pipeline itself is deterministic, so this is the patch and not the harness: two runs of the
+unrolled build both produce md5 `1e498dcd1e77c0359e42beba866f1b6a` for `n=60`, and two runs of the
+generic build both produce `538a01ea67932df3700293ec90255be0`.
+
+| Build | md5, `n=60`, same prompt and seed |
+|---|---|
+| Generic loop | `538a01ea67932df3700293ec90255be0` |
+| Taps unrolled, four rows | `1e498dcd1e77c0359e42beba866f1b6a` |
+
+### 12.3 What the divergence costs end to end
+
+Because routing changes, the per-token latency of the fast build measures a different workload:
+
+| Build | `SSM_CONV` µs/call | ms/token | decode miss total | bytes read |
+|---|---|---|---|---|
+| Generic loop | 501.8 | **192.4 – 193.2** | — | — |
+| Taps unrolled | 321.5 | 211.7 | — | — |
+| Taps unrolled, second sample | 323.5 | 260.9 | 7322 | 12.36 GiB |
+
+The 5.4 ms/token that the kernel saves (30 calls × 180 µs) is smaller than the routing swing: the
+unrolled build's two sampled paths were 19 ms and 68 ms slower per token than the generic build. Both
+samples landed on worse paths, which is a sample of two and not a general claim about divergent
+routing; what it does establish is that per-token decode cost is set by which experts get hit, and
+that quantity moves by more than any kernel inside the SSM layer.
+
+Recorded miss shape from the second sample (`avg over 119 steps`): layer 0 and layer 1 carry 4.23 and
+4.65 misses per layer, the rest sit between 0.55 and 1.81, mean 1.06. That matches §4's picture of a
+decode cache that has already collapsed adjacency, and it means `avg_run` stays at 1.00 with no
+extended runs to merge.
+
+### 12.4 Consequences for the target
+
+The SSM pair is 31.2 ms of a 192 ms token. Holding everything else fixed, a 1.56× SSM conv kernel is
+worth 5.4 ms, taking the token to 187 ms, or 5.35 tok/s. The decode target is 20 tok/s, which is
+50 ms, so the levers measured across §4, §8, §9 and §12 have this shape:
+
+| Lever | Cost today (ms) | Worth | tok/s with only this lever |
+|---|---|---|---|
+| SSM conv, unrolled (not usable, changes output) | 14.8 | −5.4 | 5.35 |
+| `GATED_DELTA_NET`, same structure | 16.4 | −16.4 | 5.68 |
+| Node barriers | 7.7 | −7.7 | 5.42 |
+| Dense `MUL_MAT` | 66.2 | bandwidth-bound, needs fewer bytes | — |
+| LES install nodes | 43.8 | exposure, hidden only with better overlap | — |
+
+Stack these and the arithmetic is bounded by §3's zero-I/O floor of 139.7 ms. Take that floor, which
+already pretends expert reads are free, and then delete the entire SSM pair (31.2 ms) and every node
+barrier (7.7 ms) from it: 139.7 − 31.2 − 7.7 = 100.8 ms, or 9.9 tok/s. That is a bound built out of
+two impossible assumptions at once, and it is still half of the 50 ms that 20 tok/s needs.
+
+So the target is not reachable by deleting work inside one token. It needs more than one accepted
+token per round, which is what DSpark does and what §10 says is blocked on integration rather than
+speed. That places DSpark ahead of any further SSM micro-optimisation.

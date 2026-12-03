@@ -79,3 +79,8 @@ build_*/
 artifacts/metal_prof/*.trace
 artifacts/metal_prof/*.gputrace
 artifacts/metal_prof/*.log
+
+# Board-side scratch: experiment logs, one-off shims and commit-message drafts
+/.tmp_*
+/_*
+.DS_Store
