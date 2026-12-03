@@ -525,3 +525,86 @@ two impossible assumptions at once, and it is still half of the 50 ms that 20 to
 So the target is not reachable by deleting work inside one token. It needs more than one accepted
 token per round, which is what DSpark does and what §10 says is blocked on integration rather than
 speed. That places DSpark ahead of any further SSM micro-optimisation.
+
+## 13. Prefill: what length costs, and where 200 tok/s would sit
+
+§3 had one prefill point (784 tokens, `-b 512 -ub 512`). Three more were measured on the real
+weights with the decode cache off, so the length dependence can be separated from everything else.
+
+| tokens | ubatch | ms/token | tok/s | wall | expert `pread` | bytes/token |
+|---|---|---|---|---|---|---|
+| 784 | 512 | 54.98 | 18.19 | 43.1 s | 29.3 s (68%) | 12.9 MiB |
+| 2060 | 4096 | 55.54 | 18.00 | 114.4 s | 14.9 s (13%) | 7.1 MiB |
+| 4102 | 4096 | 57.06 | 17.53 | 234.1 s | 15.3 s (6.5%) | 3.6 MiB |
+| 8637 | 10240 | **66.91** | **14.95** | 577.9 s | 15.4 s (**2.7%**) | **1.74 MiB** |
+
+Two things fall out.
+
+**Prefill is not an I/O problem past a few hundred tokens.** The 68% figure in §3 belongs to a
+784-token ubatch of 512, where every expert row is read for a couple of hundred tokens of work. At
+10k the reads are 15.4 s of 577.9 s, because 8637 tokens amortise the same expert rows down to
+1.74 MiB/token — 33× less than decode's 57.6. Quoting §3's 68% as "prefill is expert-I/O bound"
+would be wrong at the length actually being targeted.
+
+**The length-dependent part is small and quadratic.** Subtracting the shortest run's 54.98 ms:
+
+| tokens | Δ ms/token | Δ / n² |
+|---|---|---|
+| 2060 | 0.56 | 1.32e-7 |
+| 4102 | 2.08 | 1.24e-7 |
+| 8637 | 11.93 | 1.60e-7 |
+
+The ratio is flat, so `ms/token ≈ 55.0 + 1.4e-7·n²`. The quadratic term is the 10 full-attention
+layers; it contributes 12 ms of 67 ms at 10k, i.e. 18%. **The other 55 ms is length-independent**,
+and it is the same per-token work decode pays. The last row also raises ubatch from 4096 to 10240,
+so part of its 1.6e-7 is that change rather than length; the two middle rows share a ubatch and are
+the cleaner pair.
+
+### 13.1 200 tok/s at 10k is 100% of the measured engine
+
+Prefilling 8637 tokens at 200 tok/s takes 43.2 s. The active work is ~3.0 GMAC/token (about 2.5
+G from the 40 layers plus 0.5 G for the LM head), so 25.9 TMAC in 43.2 s is **600 GMAC/s**.
+
+That is exactly the IME2 issue rate `probe_hp_peak.cpp` measured on this board: 338.5 GMAC/s across
+eight A100 cores plus ~260 on X100, 600 total, and the 10K Q4_0 GEMM of the 2B model already runs at
+96% of it. So the prefill target is not "a faster kernel" — it is a demand for **100% engine
+utilisation for the whole 43 seconds**, with zero memory stalls.
+
+Measured today: 25.9 TMAC in 577.9 s is **44.8 GMAC/s, 7.5% of the engine**. There is 13× of headroom
+to the wall and the target sits on the wall. A realistic landing of 50–70% would be 100–130 tok/s at
+10k, which is 5–7× faster than now and still short of 200.
+
+This is the same shape as the decode conclusion in §12.4: both targets are set at the hardware
+limit rather than near it.
+
+### 13.2 Why the SSM conv cannot be fixed by hand-unrolling: it is a reduction chain
+
+§12 assumed the generic loop was a serial `fmadd` chain and that unrolling to a literal tap count
+would let the loads overlap. Disassembling the built kernel shows otherwise.
+
+The generic loop compiles to `vmul.vv` followed by **`vfredosum`** — gcc vectorises across the four
+taps and uses an *ordered* reduction, which is what makes it bit-exact with a sequential sum. The
+hand-written version compiles to scalar `fmadd.s`. `fma(a,b,c)` rounds once where `round(a*b)+c`
+rounds twice, so the two orders disagree in the last bits even though both walk tap0→tap3.
+
+That also explains the earlier confusion: the four-row interleave never changed the reduction, and
+`no-tree-vectorize` on its own did not change the answer either — 1e498dcd both ways. What changes
+the answer is fma versus mul-then-add, and `-ffp-contract` cannot be set through
+`__attribute__((optimize(...)))`: the rebuilt helper still held all 28 `fmadd.s`.
+
+| Build | Helper fp instructions | md5 (n=60) |
+|---|---|---|
+| Generic | `vmul.vv` + `vfredosum` | `538a01ea67932df3700293ec90255be0` |
+| 4 rows, `no-tree-vectorize` | 28 × `fmadd.s` | `1e498dcd1e77c0359e42beba866f1b6a` |
+| 4 rows, `no-tree-vectorize`,`fp-contract=off` | 28 × `fmadd.s` (attribute ignored) | `1e498dcd1e77c0359e42beba866f1b6a` |
+
+Isolated microbenchmarks do not predict the engine here: a standalone program matching the same
+source shape reported 0/1024 differing rows between the two orders, because at file scope gcc
+contracted both and the comparison was between two identical mistakes.
+
+The fix follows from the instruction mix rather than from the source. `vfredosum` is a serial
+4-deep chain per row and there are 1024 rows per thread, which is the 500 µs. Vectorising across
+**rows** instead of across taps removes it: four `vlse32` gathers (stride `ncs`) plus three
+`vfadd.vv` accumulate each lane over its four taps in tap order, so it is both bit-exact and free of
+the reduction chain. That is the next attempt, and it has to be written with intrinsics
+(`__riscv_vfmul` then `__riscv_vfadd`) precisely because intrinsics cannot contract.
