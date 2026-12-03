@@ -262,7 +262,7 @@ Each entry is a hypothesis that was implemented and measured, not a guess.
 | Reorder experts inside each layer file so co-requested ones are adjacent, and permute `ffn_gate_inp` rows with them, so `merge-scan` can coalesce | **Prediction 2.39 avg_run, measured 1.05.** The model stays bit-identical (output md5 unchanged), so the transformation is sound, but the merge input is the **miss** set, not the request set, and steady state has only 0.85 misses per layer. No adjacency exists to exploit. Reverted. |
 | A bigger decode window cuts decode time by cutting bytes | **Not measurably.** W=96 removes 21% of misses and bytes; gen time stays inside the 10% noise band. Bytes are not what costs the 200 ms. |
 | Partition `MUL_MAT_ID` by **expert** instead of by column block, so each of 8 threads owns one expert and computes all 512 columns | **No effect.** 211.38 ms/token vs 211.35 baseline. The MoE kernel is bound by its inner dequant + `vmadot` stream, not by GEMM invocation count or throwaway `b_col` staging. Reverted. |
-| Vectorize `ssm_conv` inner loop with `vlse32` strided column loads (4 taps × VFMACC) | **Negative.** 261.36 ms/token vs 214.74. The 16-byte-strided gather costs more than the scalar 4-tap MACs it replaces. Reverted. |
+| Vectorize `ssm_conv` inner loop with `vlse32` strided column loads (4 taps × VFMACC) | **Negative.** 261.36 ms/token vs 214.74. The 16-byte-strided gather costs more than the scalar 4-tap MACs it replaces. Reverted. §9 then showed why no kernel rewrite can work yet: the scalar loop is **3.1 µs standalone and 502 µs in-engine**, so the bottleneck is the memory behaviour, not the instruction mix. |
 | `INNER_BLK_LOOP754` (33.6% of decode) is the Q6_K LM head, the model's only Q6_K tensor | **False.** In prefill the same symbol drops to 16.0% while `ssm_conv` rises to 32.9%, so it does not scale with vocabulary. The op-level budget (§9) then pinned it down: it is the IME2 Q4_0/Q6_K GEMM inner loop in general, and dense `MUL_MAT` (33%) is most of it while routed `MUL_MAT_ID` is 13%. |
 | TCM staging accelerates B=1 expert GEMM | **Unreachable.** `/dev/tcm_sync_mem` missing ⇒ `tcm_buffer == nullptr`; the fast path also demands `valid_ep_count == n_as`, false at 8-of-64. |
 | Leaving `LLAMA_MOE_DECODE_WINDOW` unset lets the engine pick a sane window from the bank | **False.** Unset disables the cache: `hit=0`, 540 MiB/token, 2.3–2.4 tok/s. |
@@ -312,12 +312,47 @@ remaining ~1.18 GB is streamed once per token by the dense matmuls. 66.2 ms for 
 **≈ 18 GB/s effective, against a 24–27 GB/s measured DRAM stream** — so dense `MUL_MAT` is a
 bandwidth problem, and the only lever left there is reading fewer bytes.
 
+### The SSM anomaly: 15.6% of the token, 80x more than its arithmetic
+
+`SSM_CONV` and `GATED_DELTA_NET` are 30 calls each per token (one per recurrent layer) and cost
+**501.8 + 556.0 µs**, i.e. **31.7 ms/token**. Neither is doing much arithmetic:
+
+| Measurement | Value |
+|---|---|
+| `SSM_CONV` with its row loop | **501.8 µs/call** |
+| `SSM_CONV` with the row loop disabled (`SSM_CONV_NOOP`) | **2.3 µs/call** |
+| Same loop standalone, 8 persistent threads, 2 spin barriers | **3.1 µs** |
+| 8192 MACs/thread at 1.6 GHz, if compute-bound | ~5 µs |
+| Measured cost per MAC in-engine | **61 ns ≈ 100 cycles** |
+
+Runtime geometry (`nc=4 ncs=5 nr=8192 n_t=2 n_s=1 nth=8 ir=1024`) confirms 8192 MACs per thread, and
+the code itself asserts contiguity (`GGML_ASSERT(src0->nb[1] == src0->ne[0]*sizeof(float))`, measured
+`nb1 = 20 B = 5 floats = ncs*4`). So the loop reads two contiguous 40 KB streams; nothing about it
+justifies 100 cycles per MAC.
+
+Four causes were eliminated by measurement:
+
+| Cause | Test | Result |
+|---|---|---|
+| Op fusion swallowing neighbours | `GGML_CPU_DISABLE_FUSION=1` | 491.3 µs vs 491.5 µs — unchanged |
+| Expert streaming evicting the buffers | `LLAMA_MOE_SKIP_READ=1` | `SSM_CONV` unchanged at 502.0 µs while `MAP_CUSTOM1` fell 5266 → 313 µs |
+| Denormal inputs trapping to a slow path | standalone loop fed `1e-41` values | 3.1 µs; the core flushes denormals to zero |
+| Thread spawn / dispatch | persistent-thread benchmark | spawn excluded, 3.1 µs |
+
+What is left is that each load misses and the `sumf` dependency chain plus the runtime-valued `nc`
+prevent the 8 loads per row from overlapping — 100 cycles per MAC is one DRAM latency per load. The
+correct fix is therefore **software prefetching across `i1`, or restructuring to 4 independent
+accumulators so the loads pipeline**, not a wider vector type.
+
+This is exactly why the earlier `vlse32` rewrite regressed (§8): it widened the vector while leaving
+the memory behaviour alone. Any SSM work has to move the memory access pattern first.
+
 ### Where the real headroom is
 
 | Target | ms/token | Note |
 |---|---|---|
-| `GATED_DELTA_NET` + `SSM_CONV` | **31.2** | 546 and 492 µs per call for 30 calls each. A 4-tap conv over 8192 channels should not cost 492 µs; this is generic RVV with no IME2 use. Biggest recoverable block. |
-| LES install nodes (`MAP_CUSTOM1/2`) | **43.8** | Real expert I/O (`pread`) surfaced as graph nodes. Already overlapped partly by lookahead; fully hiding it is the §4 problem that is closed. |
+| `GATED_DELTA_NET` + `SSM_CONV` | **31.2** | 556 and 502 µs per call for 30 calls each. Not arithmetic-bound — see above. |
+| LES install nodes (`MAP_CUSTOM1/2`) | **43.8** | Real expert I/O (`pread`) surfaced as graph nodes. `SKIP_READ` drops them to 0.4% + 1.5%, so this is exposure, not volume; hiding it fully is the §4 problem. |
 | Node barriers | 7.7 | Ceiling is ~4% of the token even if driven to zero. |
 | Dense `MUL_MAT` | 66.2 | Bandwidth-bound; needs fewer bytes, not a better kernel. |
 
