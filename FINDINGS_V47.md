@@ -2292,3 +2292,99 @@ ops plus `CONCAT` are 107 s of the 201 s and are memory-shaped work that should
 cost ~15 s, which is the largest single block left that does not touch the
 arithmetic. That is the work worth doing; it takes the run to roughly 40 tok/s at
 10k, not 200.
+
+## 30. Decode: the harness finally runs, and a bigger draft is not better
+
+### 30.1 Why the DSpark figure had never been measured
+
+Section 17.3 recorded three failures and concluded DSpark needed an integration
+fix. Two of those were artefacts of how it was invoked:
+
+- `llama-cli ... -no-cnv` prints `--no-conversation is not supported by
+  llama-cli` and drops into the interactive loop, where it blocks on stdin. The
+  "hang" was a prompt waiting for a line that never came. The flag for one-shot
+  use is `-st` / `--single-turn`.
+- `[spec] failed to measure draft model memory: failed to create llama_context
+  from model` looks fatal and is not. `common_get_device_memory_data` in
+  `common/fit.cpp:66` creates a context with `ctx_other == nullptr`, and
+  `llama-context.cpp:104` refuses that for a dflash model. The caller at
+  `tools/server/server-context.cpp:896` catches it and continues; the only
+  consequence is that the draft's bytes are not added to the fit target. The
+  draft context built later, at `server-context.cpp:972`, does set
+  `cparams.ctx_other = ctx_tgt`.
+
+So the pipeline was never broken. `llama-completion` has no speculative flags at
+all, which is why every earlier attempt through it failed; `llama-cli` is a
+`server_context` front end and does load the draft.
+
+### 30.2 The acceptance sweep, on prose instead of one short prompt
+
+`-n 128 -st --temp 0 --seed 1`, prompt `"One two three four five six seven eight
+nine ten"`, which produces open-ended prose, against the
+`"The capital of France is"` control:
+
+| draft max | prose tok/s | notes |
+|---|---|---|
+| none | **2.9** | |
+| 1 | 2.9 | |
+| 2 | 2.8 | |
+| 3 | 2.4 | |
+| 5 | 2.3 | |
+| 10 | **1.1** | `acc=0` on most rounds |
+| 10 (Paris prompt) | 4.1 - 4.8 | `draft=10 acc=9` |
+
+`LLAMA_SPEC_PROBE=1` shows what happens: on the Paris prompt a round drafts 10 and
+accepts 9; on prose the same 10 drafts accept 0, 0, 1, 2, 3. Verification widens
+the per-round expert union, so at `acc=0` the round costs a full 11-position
+target pass plus 10 draft passes to emit 1 token, and throughput lands at 1.1
+tok/s - **2.6x slower than not speculating at all**.
+
+This falsifies §19.3's reading that draft max 10 is the right operating point.
+That sweep ran the Paris prompt, where acceptance is near 1.0, and the curve it
+measured is a property of that prompt, not of the pipeline. §19.4's "pad fast
+path, D=10 -> 5.4-5.8 tok/s" is a best case, not the state of decode.
+
+The fix this points at is not a constant: draft length has to follow observed
+acceptance. An adaptive draft that tracks recent acceptance and shrinks to 1-2
+when it collapses would keep the 4-5 tok/s high-acceptance case and remove the
+1.1 tok/s regression, which is a real change to the shape of the curve rather
+than a tuning knob.
+
+### 30.3 Memory bandwidth of the board, measured
+
+`les-core-real.gguf` is 1 595 148 512 B and fits in page cache:
+
+| readers | aggregate |
+|---|---|
+| 1 (warm `dd`) | **4.4 GB/s** |
+| 2 | 3.5 GB/s |
+| 4 | 7.2 GB/s |
+| 8 | **9.0 GB/s** |
+
+The 2-reader figure is below 1 reader because the two `dd`s split 128 MB blocks;
+read it as noise in the harness, not a bandwidth cliff.
+
+This gives decode a second ceiling to check against. Plain decode has to stream
+the whole dense core once per token: 1.595 GB at 4.4 GB/s is **362 ms/token =
+2.76 tok/s**, against the measured 2.9. So un-speculated decode is exactly at its
+dense-weight streaming bound and there is nothing to win inside the kernels.
+
+Speculation is the only way past it, because one round reads the dense weights
+once for up to 11 positions. At `acc=9` the naive bound would be
+1.595 GB / 9.0 GB/s = 177 ms per round for 10 tokens, i.e. ~56 tok/s. The
+measured 4.1-4.8 says rounds are nowhere near bandwidth-bound at that point: they
+are bound by round overhead - draft passes, the widened expert union, and the
+serial phase chain in §19.4. That is where a 20 tok/s attempt would have to work,
+and it is overhead, not bytes.
+
+### 30.4 Both targets, against measured ceilings
+
+| target | needs | best measured | verdict |
+|---|---|---|---|
+| 10k prefill 200 tok/s | 495 GMAC/s aggregate over ~21 TMAC | 365 GMAC/s peak any-op | out of reach |
+| B=1 decode 20 tok/s | 50 ms/token | 2.9 (plain), 4.1-4.8 (D=10, high acceptance) | out of reach as specified |
+
+Decode's 50 ms budget against a 362 ms dense-weight stream is the harder of the
+two. It improves only by amortising the stream over more accepted tokens, which
+is a speculative-decoding scheduling problem, and the acceptance measured on
+ordinary text is 0-2 in 10.
