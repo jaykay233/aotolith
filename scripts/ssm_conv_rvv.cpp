@@ -77,6 +77,28 @@ void ssm_conv_nc4(const float * s, const float * c, float * x, int64_t ir, int64
 
 } // namespace spacemit_kernels::rvv
 
+// z[i] = x[i] * y[i]. One multiply per element and nothing else, so every
+// vector form is bit-identical to the scalar loop by construction: no
+// contraction, no reassociation, no reduction.
+//
+// The scalar loop in vec.h has no SIMD branch at all, and the gated delta net
+// calls it once per state row per token to apply exp(g) to the transposed
+// state: S_v rows of S_v elements, 40 layers, every token. At 4k that is 1.3
+// billion scalar multiplies.
+//
+// z and x alias in the gated delta net's call (the row is scaled in place), so
+// the parameters carry no restrict: loads happen before the store either way.
+extern "C" void ggml_vec_mul_f32_rvv(const int n, float * z, const float * x, const float * y) {
+    int i = 0;
+    while (i < n) {
+        const size_t vl = __riscv_vsetvl_e32m8((size_t) (n - i));
+        const vfloat32m8_t vx = __riscv_vle32_v_f32m8(x + i, vl);
+        const vfloat32m8_t vy = __riscv_vle32_v_f32m8(y + i, vl);
+        __riscv_vse32_v_f32m8(z + i, __riscv_vfmul_vv_f32m8(vx, vy, vl), vl);
+        i += (int) vl;
+    }
+}
+
 // Widening f32 vector form of ggml_vec_mad_f16:
 //   y[i] = fp16(f32(y[i]) + f32(x[i]) * v)
 // which is what the scalar tail of ggml_vec_mad_f16 computes. Flash attention

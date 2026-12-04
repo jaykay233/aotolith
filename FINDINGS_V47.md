@@ -1493,6 +1493,11 @@ own out-of-line call: 512 calls per token-head. At 23.21 tok/s a row costs about
 312 cycles against roughly 180 for the half-width instructions alone, so call
 overhead and the unused half of each register are both in there.
 
+§24 refutes this paragraph. The primitive is not half-width and is not paying
+call overhead: linked from the real library it measures 64 ns for a 128-element
+dot, and an inlined copy in `ops.cpp` is slower, not faster. The 312 cycles are
+real, but they are not in the instructions this paragraph blames.
+
 ### 23.5 Where 4k stands
 
 With the dispatch restored, 4k prefill (`-b 4096 -ub 4096`, 8 threads, Q4_0,
@@ -1518,3 +1523,126 @@ transpose, and `GATED_DELTA_NET` on a half-width f32 path.
 
 `538a01ea67932df3700293ec90255be0` reproduced after every step above, including
 after the `ops.cpp` restore and the dispatch re-install.
+
+## 24. `GATED_DELTA_NET`: the primitive is 64 ns and the op pays 190
+
+§23.4 closed by blaming `ggml_vec_dot_f32` for costing ~312 cycles per state row,
+reading the row as eight half-width `f32m1` instructions plus out-of-line call
+overhead. That inference is wrong, and the measurement that refutes it is cheap:
+link the real symbol out of `libggml-cpu.so` and call it in a loop.
+
+### 24.1 The primitive, measured
+
+`scripts/dot_real_bench.cpp` links `ggml_vec_dot_f32` from the built library and
+calls it with `n = 128`:
+
+| call | cost |
+|---|---|
+| two hot 512-byte buffers | 63.9 ns |
+| every row of a 64 KB state, hot `k` | 64.9 ns |
+| the same, while another process runs a 4k prefill | 63.8 ns |
+| 8 threads, private states | 26.1 us per token-head walk |
+
+64 ns at 2.2 GHz is 141 cycles for 128 elements, which is what a `f32m8` loop
+should cost. The function is fine, it does not inline into anything unexpected
+(`ops.cpp.o` carries 8 relocations for it), and it does not slow down because
+another workload is running.
+
+### 24.2 Where the op's time actually goes
+
+`scripts/gdn_sections.py` marks six sections per token iteration with
+`CLOCK_MONOTONIC`. Sections advance a local timestamp, so they compose and cover
+the whole loop body. Totals over a 4k run, summed across 8 threads:
+
+| section | thread-time | share | per token iteration |
+|---|---|---|---|
+| `dot_k` | 115.0 s | 40.3% | 24.4 us (128 dots, 190 ns each) |
+| `dot_q` | 111.8 s | 39.2% | 23.8 us (128 dots, 186 ns each) |
+| `mad` | 40.7 s | 14.3% | 8.7 us (128 calls, 68 ns each) |
+| `scale` (with `expf`) | 16.9 s | 5.9% | 3.6 us |
+| `state_in` + `snap` | 0.6 s | 0.2% | — |
+| sum | 285.0 s | | 60.6 us |
+
+285 s is 35.6 s of wall time times 8 threads, so the sections account for all of
+`GATED_DELTA_NET` and nothing is hiding between them. The run reports 4,695,360
+token iterations, which is what makes 60.6 us the right unit.
+
+So the op's dot is 190 ns against a 64 ns primitive, and its `mad` is 68 ns
+against 37 ns. The seven tests below each remove one candidate explanation.
+
+### 24.3 What it is not
+
+| hypothesis | test | result |
+|---|---|---|
+| the function body is slow | real symbol in isolation | 63.9 ns, not 190 |
+| half-width `f32m1` path (§23.4) | disassembly has `vle32.v`, `vfmacc.vv`, `vfredusum`; isolation is 141 cycles | refuted |
+| cross-TU call overhead | identical RVV dot placed in `ops.cpp` so it inlines (`scripts/gdn_local_dot.py`) | `dot_k` got *worse*: 125.7 s vs 118.9 s on the library call |
+| cores are not all X100 | `cache/index*/size` and `cpufreq` for cpu0-7 | all 64 KB L1D, 4 MB L2, 2.2 GHz |
+| misaligned state | sweep state start at 0/4/8/16/32/64/128/252/256 bytes (`scripts/gdn_align_bench.cpp`) | `mad` flat at 36-41 ns |
+| L1 capacity, 64 KB state in a 64 KB L1 | `dot` over the state vs two hot buffers | 64.9 vs 63.9 ns |
+| 8 threads contending | `-t 4` vs `-t 8` | `dot_k` 113.6 s vs 115.2 s of thread-time per unit, identical |
+| thread oversubscription | 6 extra spinning threads added to the replica | 26.1 -> 43.9 us, but refuted below |
+| the MoE IO pool stealing cores | `LLAMA_MOE_IO_THREADS=0` vs `6` | `dot_k` 114.46 s vs 114.71 s |
+| streaming `k/q/v` from the model tensors | replica reading at the real 8 KB token stride | 24.2 -> 25.2 us, +4% |
+| call overhead in general | function pointer vs direct call | 60.8 vs 63.9 ns |
+
+The oversubscription row is the one that looked convincing and then fell apart:
+six spinners do reproduce the gap, but `-t 4` and `-t 8` cost the same per unit,
+`LLAMA_MOE_IO_THREADS=0` changes nothing, and sampling `/proc/<pid>/task/*` during
+a 4k prefill shows 9 threads with 8 running. There is no extra thread to steal
+from.
+
+What is left after all of that is aggregate memory-system behaviour under the
+full workload, which no isolated replica reproduces. The op stays as it is: it
+is 16.9% of prefill, its arithmetic is already on m8 paths, and the 3x is not
+reachable from the code this file can see.
+
+### 24.4 `ggml_vec_mul_f32` was fully scalar
+
+`vec.h` has no SIMD branch for it at all, and the gated delta net calls it once
+per state row per token in the `kda` form. `scripts/patch_mul_f32.py` adds an
+`f32m8` path in `ssm_conv_rvv.cpp`, one multiply per element and nothing else, so
+every vector form is bit-identical to the loop by construction. Measured effect
+on 4k prefill: `GATED_DELTA_NET` 35.6 -> 35.9 s. Neutral, which is consistent
+with 24.2: `scale` was never more than 5.9%. Kept, since it is neutral here,
+bit-exact, and other call sites get it.
+
+### 24.5 The cycle-level picture of a whole 4k prefill
+
+`perf stat` over a full 4k prefill, `-t 8`, `LLAMA_MOE_IO_THREADS=6`:
+
+| counter | value |
+|---|---|
+| task-clock | 1429.8 s (6.50 CPUs of 8) |
+| user / sys | 1399.0 s / 31.9 s |
+| instructions | 468.3 G |
+| IPC | 0.19 |
+| major faults | 0 |
+
+`[moe-ssd]` accounting from the same run: `miss=18078`, `bytes=30506.6 MiB`,
+`pread=169499 ms`, `avg_run=1.00`, `syscalls=99.6%`.
+
+Two things follow. First, expert reads are 30.5 GB and the 169.5 s of `pread` is
+the *sum over the IO threads*: wall cost is ~32 s of 220 s, or 15%, which is
+953 MB/s against a 3.32 GB/s device. Second, `avg_run = 1.00` means each `pread`
+fetches exactly one expert, so there is no coalescing to be had from batching the
+submission. A queue depth that reaches device peak would take that 32 s to about
+9 s, which is worth 11% of prefill and considerably more of decode, where the
+same code streams weights every token.
+
+### 24.6 Where 4k stands
+
+`209.3 s`, 4889 tokens, **23.36 tok/s**. Op split unchanged from §23.5 within
+noise: `MUL_MAT_ID` 39.6 s, `FLASH_ATTN_EXT` 38.6 s, `GATED_DELTA_NET` 35.9 s,
+`MUL_MAT` 24.0 s, `SSM_CONV` 17.2 s, `CONCAT` 8.3 s.
+
+The arithmetic for the target is worth stating plainly. 200 tok/s at 10k context
+is 50 s for 10 000 tokens, and this run already spends 188 s on compute at 4k.
+`MUL_MAT_ID` at 127 GMAC/s against a 747 GMAC/s engine is a 5.9x on 18.9% of the
+time, and no combination of the remaining ops gets to 50 s without the GEMMs
+running near the engine's issue rate.
+
+### 24.7 Precision
+
+`538a01ea67932df3700293ec90255be0` reproduced after the `f32m8` `mul` path and
+after every diagnostic was reverted.
