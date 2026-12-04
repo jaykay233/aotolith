@@ -1,0 +1,1062 @@
+diff --git a/ggml/CMakeLists.txt b/ggml/CMakeLists.txt
+index dc8899b..5c4902f 100644
+--- a/ggml/CMakeLists.txt
++++ b/ggml/CMakeLists.txt
+@@ -176,6 +176,7 @@ option(GGML_RV_ZFH           "ggml: enable riscv zfh"         ON)
+ option(GGML_RV_ZVFH          "ggml: enable riscv zvfh"        ON)
+ option(GGML_RV_ZICBOP        "ggml: enable riscv zicbop"      ON)
+ option(GGML_RV_ZIHINTPAUSE   "ggml: enable riscv zihintpause" ON)
++option(GGML_RV_ZBA           "ggml: enable riscv zba"         ON)
+ option(GGML_RV_ZVFBFWMA      "ggml: enable riscv zvfbfwma"    OFF)
+ option(GGML_XTHEADVECTOR     "ggml: enable xtheadvector"      OFF)
+ option(GGML_VXE              "ggml: enable vxe"               ${GGML_NATIVE})
+diff --git a/ggml/src/ggml-cpu/CMakeLists.txt b/ggml/src/ggml-cpu/CMakeLists.txt
+index 8c735a0..c68cc00 100644
+--- a/ggml/src/ggml-cpu/CMakeLists.txt
++++ b/ggml/src/ggml-cpu/CMakeLists.txt
+@@ -457,8 +457,14 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
+                 ggml-cpu/spacemit/ime2_kernels.cpp
+                 ggml-cpu/spacemit/ime_kernels.h
+                 ggml-cpu/spacemit/rvv_kernels.cpp
++                ggml-cpu/spacemit/ssm_conv_rvv.cpp
+                 ggml-cpu/spacemit/rvv_kernels.h
+             )
++            # Only this kernel needs contraction off: it must reproduce the
++            # generic loop's mul-then-add order bit for bit. Applying the flag to
++            # the whole of ops.cpp would change every other operator.
++            set_source_files_properties(ggml-cpu/spacemit/ssm_conv_rvv.cpp
++                PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+         endif()
+         if(NOT GGML_CPU_ALL_VARIANTS)
+             set(MARCH_STR "rv64gc")
+diff --git a/ggml/src/ggml-cpu/common.h b/ggml/src/ggml-cpu/common.h
+index abbadc3..05d22fd 100644
+--- a/ggml/src/ggml-cpu/common.h
++++ b/ggml/src/ggml-cpu/common.h
+@@ -6,7 +6,11 @@
+ #include "ggml-impl.h"
+ #include "simd-mappings.h"
+ 
+-#define GGML_FA_TILE_Q  64
++#define GGML_FA_TILE_Q  512
++// Rows needed to take the tiled path at all. Independent of the tile height: the
++// kernel clamps to the real row count, and the tile height is chosen for the K
++// repack amortisation, not for this decision.
++#define GGML_FA_TILE_Q_MIN 64
+ #define GGML_FA_TILE_KV 64
+ 
+ #ifdef __cplusplus
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index cd5c61a..33559e0 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -3010,6 +3010,122 @@ static int ggml_cpu_try_fuse_ops(
+     return 0;
+ }
+ 
++// 按 op 类型的墙钟累加（仅 ith==0，用来看「一个 token 的时间到底花在哪类节点上」，
++// 以及节点边界上的 straggler 等待有多少）。GGML_OP_PROFILE=1 打开。
++static uint64_t g_op_ns[GGML_OP_COUNT];
++static uint64_t g_op_calls[GGML_OP_COUNT];
++static uint64_t g_barrier_ns;
++static int g_op_prof_on = -1;
++/*<<<SHAPE_PROFILE_BEGIN>>>*/
++// Per-shape breakdown for the ops whose cost depends on the operand shape.
++// Keyed by the weight shape plus the output shape, which is what decides whether
++// a Q4_0 weight can be repacked for IME2 and how much work the op is.
++#define GGML_OP_PROF_SHAPE_MAX 256
++struct ggml_op_prof_shape {
++    int      op;
++    int      type;
++    int64_t  w0, w1;     // weight ne[0], ne[1]
++    int64_t  o0, o1, o2; // output ne[0], ne[1], ne[2]
++    uint64_t ns;
++    uint64_t calls;
++};
++static struct ggml_op_prof_shape g_op_shape[GGML_OP_PROF_SHAPE_MAX];
++static int g_op_shape_n = 0;
++static int g_op_shape_on = -1;
++
++static void ggml_op_prof_shape_add(const struct ggml_tensor * node, uint64_t dt) {
++    if (g_op_shape_on != 1) {
++        return;
++    }
++    const struct ggml_tensor * s0 = node->src[0];
++    if (s0 == NULL) {
++        return;
++    }
++    const int      key_op   = (int) node->op;
++    const int      key_type = (int) s0->type;
++    const int64_t  kw0 = s0->ne[0], kw1 = s0->ne[1];
++    const int64_t  ko0 = node->ne[0], ko1 = node->ne[1], ko2 = node->ne[2];
++
++    for (int i = 0; i < g_op_shape_n; ++i) {
++        struct ggml_op_prof_shape * e = &g_op_shape[i];
++        if (e->op == key_op && e->type == key_type &&
++            e->w0 == kw0 && e->w1 == kw1 &&
++            e->o0 == ko0 && e->o1 == ko1 && e->o2 == ko2) {
++            e->ns    += dt;
++            e->calls += 1;
++            return;
++        }
++    }
++    if (g_op_shape_n >= GGML_OP_PROF_SHAPE_MAX) {
++        return;
++    }
++    struct ggml_op_prof_shape * e = &g_op_shape[g_op_shape_n++];
++    e->op    = key_op;
++    e->type  = key_type;
++    e->w0 = kw0; e->w1 = kw1;
++    e->o0 = ko0; e->o1 = ko1; e->o2 = ko2;
++    e->ns    = dt;
++    e->calls = 1;
++}
++/*<<<SHAPE_PROFILE_END>>>*/
++
++static uint64_t ggml_op_prof_now(void) {
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (uint64_t) ts.tv_sec * 1000000000ull + (uint64_t) ts.tv_nsec;
++}
++
++static void ggml_op_prof_dump(void) {
++    if (g_op_prof_on != 1) {
++        return;
++    }
++    uint64_t total = 0;
++    for (int i = 0; i < GGML_OP_COUNT; ++i) {
++        total += g_op_ns[i];
++    }
++    uint64_t all = total + g_barrier_ns;
++    fprintf(stderr, "op-profile: total=%.1fms barrier=%.1fms (%.1f%%)\n",
++               (double) all / 1e6, (double) g_barrier_ns / 1e6,
++               all ? 100.0 * (double) g_barrier_ns / (double) all : 0.0);
++    for (int i = 0; i < GGML_OP_COUNT; ++i) {
++        if (g_op_calls[i] == 0 || g_op_ns[i] * 5000 < total) {
++            continue;
++        }
++        fprintf(stderr, "  %-28s calls=%8llu  %.1fms  %.1f%%  avg=%.1fus\n",
++                   ggml_op_name((enum ggml_op) i),
++                   (unsigned long long) g_op_calls[i],
++                   (double) g_op_ns[i] / 1e6,
++                   all ? 100.0 * (double) g_op_ns[i] / (double) all : 0.0,
++                   (double) g_op_ns[i] / (double) g_op_calls[i] / 1e3);
++    }
++
++/*<<<SHAPE_PROFILE_BEGIN>>>*/
++    if (g_op_shape_on == 1 && g_op_shape_n > 0) {
++        for (int i = 0; i < g_op_shape_n; ++i) {
++            for (int j = i + 1; j < g_op_shape_n; ++j) {
++                if (g_op_shape[j].ns > g_op_shape[i].ns) {
++                    struct ggml_op_prof_shape t = g_op_shape[i];
++                    g_op_shape[i] = g_op_shape[j];
++                    g_op_shape[j] = t;
++                }
++            }
++        }
++        fprintf(stderr, "op-profile-shape: weight = src0 [ne0 x ne1], out = dst [ne0 x ne1 x ne2]\n");
++        for (int i = 0; i < g_op_shape_n; ++i) {
++            const struct ggml_op_prof_shape * e = &g_op_shape[i];
++            fprintf(stderr, "  %-16s %-5s w=%6lldx%-6lld out=%6lldx%-5lldx%-3lld calls=%6llu %9.1fms avg=%8.1fus\n",
++                       ggml_op_name((enum ggml_op) e->op),
++                       ggml_type_name((enum ggml_type) e->type),
++                       (long long) e->w0, (long long) e->w1,
++                       (long long) e->o0, (long long) e->o1, (long long) e->o2,
++                       (unsigned long long) e->calls,
++                       (double) e->ns / 1e6,
++                       (double) e->ns / (double) e->calls / 1e3);
++        }
++    }
++/*<<<SHAPE_PROFILE_END>>>*/
++}
++
+ static thread_ret_t ggml_graph_compute_thread(void * data) {
+     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
+     struct ggml_threadpool    * tp    = state->threadpool;
+@@ -3052,12 +3168,24 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+ 
+         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
+         // Try fused ops, fall back to normal compute
++        const uint64_t prof_t0 = (state->ith == 0) ? ggml_op_prof_now() : 0;
+         const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
+         if (n_fused > 0) {
+             node_n += n_fused;
+         } else {
+             ggml_compute_forward(&params, node);
+         }
++        if (state->ith == 0) {
++            const enum ggml_op prof_op = node->op;
++/*<<<SHAPE_PROFILE_BEGIN>>>*/
++            const uint64_t prof_dt = ggml_op_prof_now() - prof_t0;
++/*<<<SHAPE_PROFILE_END>>>*/
++            g_op_ns[prof_op] += prof_dt;
++            g_op_calls[prof_op] += 1;
++/*<<<SHAPE_PROFILE_BEGIN>>>*/
++            ggml_op_prof_shape_add(node, prof_dt);
++/*<<<SHAPE_PROFILE_END>>>*/
++        }
+ 
+         if (state->ith == 0 && cplan->abort_callback &&
+                 cplan->abort_callback(cplan->abort_callback_data)) {
+@@ -3066,7 +3194,11 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+         }
+ 
+         if (node_n + 1 < cgraph->n_nodes) {
++            const uint64_t prof_b0 = (state->ith == 0) ? ggml_op_prof_now() : 0;
+             ggml_barrier(state->threadpool);
++            if (state->ith == 0) {
++                g_barrier_ns += ggml_op_prof_now() - prof_b0;
++            }
+         }
+     }
+ 
+@@ -3301,6 +3433,15 @@ struct ggml_threadpool * ggml_threadpool_new(struct ggml_threadpool_params * tpp
+ }
+ 
+ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan) {
++    if (g_op_prof_on < 0) {
++        g_op_prof_on = getenv("GGML_OP_PROFILE") != NULL ? 1 : 0;
++/*<<<SHAPE_PROFILE_BEGIN>>>*/
++        g_op_shape_on = getenv("GGML_OP_PROFILE_SHAPE") != NULL ? 1 : 0;
++/*<<<SHAPE_PROFILE_END>>>*/
++        if (g_op_prof_on) {
++            atexit(ggml_op_prof_dump);
++        }
++    }
+     ggml_cpu_init();
+ 
+     GGML_ASSERT(cplan);
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
+index 128883b..855dcfe 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
+@@ -639,7 +639,78 @@ static ggml_backend_feature * ggml_backend_cpu_get_features(ggml_backend_reg_t r
+     GGML_UNUSED(reg);
+ }
+ 
++// Distinct from the default CPU buft so llama_model mmap wrapping skips MoE expert
++// tensors whose bytes come from preadv (see Metal ggml_backend_dev_buffer_type_alloc_only).
++static const char * ggml_backend_cpu_alloc_only_buft_get_name(ggml_backend_buffer_type_t buft) {
++    return "CPU_AllocOnly";
++    GGML_UNUSED(buft);
++}
++
++static ggml_backend_buffer_type_t ggml_backend_cpu_buffer_type_alloc_only_impl(void) {
++    static struct ggml_backend_buffer_type buft = {
++        /* .iface   = */ {
++            /* .get_name         = */ ggml_backend_cpu_alloc_only_buft_get_name,
++            /* .alloc_buffer     = */ NULL, // filled below
++            /* .get_alignment    = */ NULL,
++            /* .get_max_size     = */ NULL,
++            /* .get_alloc_size   = */ NULL,
++            /* .is_host          = */ NULL,
++            /* .is_host_addressable = */ NULL,
++        },
++        /* .device  = */ NULL,
++        /* .context = */ NULL,
++    };
++    // Reuse the default CPU alloc/alignment/host callbacks.
++    ggml_backend_buffer_type_t cpu = ggml_backend_cpu_buffer_type();
++    buft.iface.alloc_buffer = cpu->iface.alloc_buffer;
++    buft.iface.get_alignment = cpu->iface.get_alignment;
++    buft.iface.get_max_size = cpu->iface.get_max_size;
++    buft.iface.get_alloc_size = cpu->iface.get_alloc_size;
++    buft.iface.is_host = cpu->iface.is_host;
++    buft.iface.is_host_addressable = cpu->iface.is_host_addressable;
++    buft.device = ggml_backend_reg_dev_get(ggml_backend_cpu_reg(), 0);
++    return &buft;
++}
++
++static ggml_backend_buffer_type_t ggml_backend_cpu_reg_buffer_type_alloc_only(size_t device) {
++    GGML_UNUSED(device);
++    return ggml_backend_cpu_buffer_type_alloc_only_impl();
++}
++
++// 让模型加载器按「这个 buft 能不能真跑某张量」来选权重落在哪，
++// 而不是靠 supports_op 用一个没有 buffer 的假张量去猜。
++// LES 专家张量：内容由 preadv 在运行时写入，文件已是 IME2 交错布局，
++// 这里只负责把 SpacemiT 的 repack traits 挂上去，让 MUL_MAT_ID 走到 IME2 kernel。
++static bool ggml_backend_cpu_attach_tensor_traits(struct ggml_tensor * t) {
++#ifdef GGML_USE_CPU_RISCV64_SPACEMIT
++    return ggml_backend_cpu_riscv64_spacemit_attach_traits(t);
++#else
++    GGML_UNUSED(t);
++    return false;
++#endif
++}
++
++static bool ggml_backend_cpu_extra_buft_supports_tensor(ggml_backend_buffer_type_t buft, const struct ggml_tensor * t) {
++#ifdef GGML_USE_CPU_RISCV64_SPACEMIT
++    if (buft == ggml_backend_cpu_riscv64_spacemit_buffer_type()) {
++        return ggml_backend_cpu_riscv64_spacemit_supports_tensor(t);
++    }
++#endif
++    GGML_UNUSED(buft);
++    GGML_UNUSED(t);
++    return true;  // 非 SpacemiT 的 extra buft 不参与判定
++}
++
+ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const char * name) {
++    if (strcmp(name, "ggml_backend_dev_attach_tensor_traits") == 0) {
++        return (void *) ggml_backend_cpu_attach_tensor_traits;
++    }
++    if (strcmp(name, "ggml_backend_dev_buffer_type_supports_tensor") == 0) {
++        return (void *) ggml_backend_cpu_extra_buft_supports_tensor;
++    }
++    if (strcmp(name, "ggml_backend_dev_buffer_type_alloc_only") == 0) {
++        return (void *)ggml_backend_cpu_reg_buffer_type_alloc_only;
++    }
+     if (strcmp(name, "ggml_backend_set_n_threads") == 0) {
+         ggml_backend_set_n_threads_t fct = ggml_backend_cpu_set_n_threads;
+         return (void *)fct;
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index dc73696..2b43c9c 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -11,6 +11,7 @@
+ #include <algorithm>
+ #include <cfloat>
+ #include <cmath>
++#include <cstring>
+ 
+ // ggml_compute_forward_dup
+ 
+@@ -2046,6 +2047,36 @@ static void ggml_compute_forward_concat_f32(
+ 
+     const float * x;
+ 
++    // CONCAT_DIM0_ROWCOPY_BEGIN
++    // Dim-0 concat with a contiguous inner axis: each row is a copy of `ne00`
++    // floats from src0 followed by the rest from src1. The generic loop below
++    // splits over i2, which is 1 for the delta-net conv state, so this shape
++    // otherwise runs on a single thread with a bounds branch per element.
++    if (dim == 0 && nb00 == (size_t) sizeof(float) && nb10 == (size_t) sizeof(float) &&
++        nb0 == (size_t) sizeof(float)) {
++        const int64_t nrows = ne1 * ne2 * ne3;
++        const int64_t n0    = ne00;
++        const int64_t n1    = ne0 - ne00;
++
++        for (int64_t r = ith; r < nrows; r += nth) {
++            const int64_t i3 = r / (ne1 * ne2);
++            const int64_t i2 = (r / ne1) % ne2;
++            const int64_t i1 = r % ne1;
++
++            char * drow = (char *) dst->data + i1 * nb1 + i2 * nb2 + i3 * nb3;
++
++            const char * s0 = (const char *) src0->data + i1 * nb01 + i2 * nb02 + i3 * nb03;
++            memcpy(drow, s0, (size_t) n0 * sizeof(float));
++
++            if (n1 > 0) {
++                const char * s1 = (const char *) src1->data + i1 * nb11 + i2 * nb12 + i3 * nb13;
++                memcpy(drow + n0 * sizeof(float), s1, (size_t) n1 * sizeof(float));
++            }
++        }
++        return;
++    }
++    // CONCAT_DIM0_ROWCOPY_END
++
+     // TODO: smarter multi-theading
+     for (int i3 = 0; i3 < ne3; i3++) {
+         for (int i2 = ith; i2 < ne2; i2 += nth) {
+@@ -7850,6 +7881,35 @@ static void ggml_compute_forward_pad_f32(
+     const int32_t lp3 = ggml_get_op_params_i32(dst, 6);
+     const int32_t rp3 = ggml_get_op_params_i32(dst, 7);
+ 
++    // Dim-1 padding only, with contiguous rows in both tensors: every
++    // destination row is either a copy of one source row or a zero row. The
++    // generic loop below splits over i1, so a pad that widens i1 from 1 to K
++    // runs on one thread; this covers that shape with a row copy instead.
++    // Copy and zero only, so the result is unchanged bit for bit.
++    if constexpr (!circular_t) {
++        if (lp0 == 0 && rp0 == 0 && lp2 == 0 && rp2 == 0 && lp3 == 0 && rp3 == 0 &&
++            src0->nb[0] == (size_t) sizeof(float) && dst->nb[0] == (size_t) sizeof(float) &&
++            src0->nb[1] == (size_t) ne00 * sizeof(float) &&
++            dst->nb[1] == (size_t) ne0 * sizeof(float)) {
++            const int64_t row_bytes = ne0 * (int64_t) sizeof(float);
++            const int64_t nrows     = ne1 * ne2 * ne3;
++            for (int64_t r = ith; r < nrows; r += nth) {
++                char *        drow = (char *) dst_ptr + r * row_bytes;
++                const int64_t i1   = r % ne1;
++                if (i1 >= lp1 && i1 < ne1 - rp1) {
++                    const int64_t i3   = r / (ne1 * ne2);
++                    const int64_t i2   = (r / ne1) % ne2;
++                    const char *  srow = (const char *) src0->data +
++                                        i3 * nb03 + i2 * nb02 + (i1 - lp1) * nb01;
++                    std::memcpy(drow, srow, row_bytes);
++                } else {
++                    std::memset(drow, 0, row_bytes);
++                }
++            }
++            return;
++        }
++    }
++
+     // TODO: optimize
+ 
+     for (int64_t i2 = 0; i2 < ne2; ++i2) {
+@@ -8483,6 +8543,17 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
+     }
+ }
+ 
++#if defined(GGML_USE_CPU_RISCV64_SPACEMIT) && defined(__riscv_v_intrinsic)
++namespace spacemit_kernels::rvv {
++// Tiled flash attention packing helpers (see FINDINGS_V47.md section 22).
++// Both only convert and copy, so their output is bit-identical to the scalar
++// loops they replace.
++bool fa_mask_tile(const uint16_t * mask_row0, int64_t row_stride_bytes, int64_t col_offset,
++                  int tile_rows, int kv_tile, int kv_tile_sz, float slope, float * dst);
++void fa_f16_to_f32_row(const uint16_t * src, int64_t n, float * dst);
++}
++#endif
++
+ static void ggml_compute_forward_flash_attn_ext_tiled(
+         const ggml_compute_params * params,
+         ggml_tensor * dst,
+@@ -8631,9 +8702,16 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
+ 
+             // skip the tile entirely if all the masks are -inf
+             if (mask) {
++                const char * mrow0 = (const char *) mask->data + iq1*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3];
++
+                 bool can_skip = true;
++#if defined(GGML_USE_CPU_RISCV64_SPACEMIT) && defined(__riscv_v_intrinsic)
++                can_skip = spacemit_kernels::rvv::fa_mask_tile(
++                        (const uint16_t *) mrow0, (int64_t) mask->nb[1], ic,
++                        tile_rows, kv_tile, KV_TILE_SZ, slope, mask32);
++#else
+                 for (int tq = 0; tq < tile_rows; tq++) {
+-                    const ggml_fp16_t * mp_row = (const ggml_fp16_t *)((const char *) mask->data + (iq1 + tq)*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]);
++                    const ggml_fp16_t * mp_row = (const ggml_fp16_t *)(mrow0 + tq*mask->nb[1]);
+                     for (int tk = 0; tk < kv_tile; tk++) {
+                         mask32[tq * KV_TILE_SZ + tk] = slope * GGML_CPU_FP16_TO_FP32(mp_row[ic + tk]);
+                         if (mask32[tq * KV_TILE_SZ + tk] != -INFINITY) {
+@@ -8645,6 +8723,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
+                         mask32[tq * KV_TILE_SZ + tk] = -INFINITY;
+                     }
+                 }
++#endif
+ 
+                 if (can_skip) {
+                     continue;
+@@ -8667,8 +8746,9 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
+                     }
+                 }
+             }
+-            memset(KQ, 0, Q_TILE_SZ * KV_TILE_SZ * sizeof(float));
+-            simd_gemm(KQ, (const float *)Q_q, K_f32, Q_TILE_SZ, DK, KV_TILE_SZ);
++            // No clear: simd_gemm_nc seeds its accumulators at zero, which is the
++            // same bits as loading a zeroed tile. See FA_DROP_KQ_CLEAR.
++            simd_gemm_nc(KQ, (const float *)Q_q, K_f32, Q_TILE_SZ, DK, KV_TILE_SZ);
+             ggml_vec_scale_f32(Q_TILE_SZ * KV_TILE_SZ, KQ, scale);
+ 
+             // Set padded KQ entries to -inf so softmax gives them zero weight
+@@ -8721,7 +8801,11 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
+             for (int tk = 0; tk < kv_tile; tk++) {
+                 const char * v_data = (const char *)v->data + (ic + tk)*nbv1 + iv2*nbv2 + iv3*nbv3;
+                 if (kv_type == GGML_TYPE_F16) {
++#if defined(GGML_USE_CPU_RISCV64_SPACEMIT) && defined(__riscv_v_intrinsic)
++                    spacemit_kernels::rvv::fa_f16_to_f32_row((const uint16_t *) v_data, DV, V32 + tk * DV);
++#else
+                     ggml_fp16_to_fp32_row((const ggml_fp16_t *)v_data, V32 + tk * DV, DV);
++#endif
+                 } else {
+                     memcpy(V32 + tk * DV, v_data, DV * sizeof(float));
+                 }
+@@ -8953,7 +9037,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
+                                (q->type == GGML_TYPE_F32 &&
+                                 kv_is_f32_or_f16 &&
+                                 k->type == v->type &&
+-                                neq1 >= Q_TILE_SZ);
++                                neq1 >= GGML_FA_TILE_Q_MIN);
+ #ifdef GGML_SIMD
+         use_tiled &= (DV % GGML_F32_EPR == 0);
+ #endif
+@@ -9329,6 +9413,16 @@ void ggml_compute_forward_flash_attn_back(
+ 
+ // ggml_compute_forward_ssm_conv
+ 
++#if defined(GGML_USE_CPU_RISCV64_SPACEMIT) && defined(__riscv_v_intrinsic)
++namespace spacemit_kernels::rvv {
++void ssm_conv_nc4(const float * s, const float * c, float * x, int64_t ir, int64_t ncs);
++void ssm_conv_nc4_blk(const float * s, const float * c, float * x,
++                      int64_t n_c, int64_t n_t, int64_t ncs,
++                      int64_t row_stride, float * scratch);
++}
++#define GGML_SSM_CONV_NC4_RVV 1
++#endif
++
+ static void ggml_compute_forward_ssm_conv_f32(
+         const ggml_compute_params * params,
+         ggml_tensor * dst) {
+@@ -9357,6 +9451,42 @@ static void ggml_compute_forward_ssm_conv_f32(
+     const int ir1 = MIN(ir0 + dr, nr);
+     const int ir  = ir1 - ir0;
+ 
++#if defined(GGML_SSM_CONV_NC4_RVV)
++    if (nc == 4 && ir > 0) {
++        // Blocked transpose, see ssm_conv_blocked.py. A 32-token block covers
++        // one and a bit cache lines per channel on the read side, and 32
++        // channels is one full line per token on the write side.
++        constexpr int64_t BLK_T = 32;
++        constexpr int64_t BLK_C = 32;
++        const int64_t row_stride = (int64_t) dst->nb[1] / (int64_t) sizeof(float);
++
++        static thread_local std::vector<float> ssm_scratch;
++        const size_t need = (size_t) (BLK_T * BLK_C);
++        if (ssm_scratch.size() < need) {
++            ssm_scratch.resize(need);
++        }
++
++        for (int i3 = 0; i3 < n_s; ++i3) {
++            for (int64_t t0 = 0; t0 < n_t; t0 += BLK_T) {
++                const int64_t nt = MIN(BLK_T, (int64_t) n_t - t0);
++                for (int64_t c0 = 0; c0 < ir; c0 += BLK_C) {
++                    const int64_t ncc = MIN(BLK_C, (int64_t) ir - c0);
++                    const float * sb = (const float *) ((const char *) src0->data +
++                            (ir0 + c0)*(src0->nb[1]) + t0*(src0->nb[0]) + i3*(src0->nb[2]));
++                    const float * cb = (const float *) ((const char *) src1->data +
++                            (ir0 + c0)*(src1->nb[1]));
++                    float * xb = (float *) ((char *) dst->data +
++                            (ir0 + c0)*(dst->nb[0]) + t0*(dst->nb[1]) + i3*(dst->nb[2]));
++
++                    spacemit_kernels::rvv::ssm_conv_nc4_blk(sb, cb, xb, ncc, nt, ncs, row_stride,
++                                                           ssm_scratch.data());
++                }
++            }
++        }
++        return;
++    }
++#endif
++
+     for (int i3 = 0; i3 < n_s; ++i3) {
+         for (int i2 = 0; i2 < n_t; ++i2) {
+             // {d_conv - 1 + n_t, d_inner, n_seqs}
+@@ -9367,6 +9497,11 @@ static void ggml_compute_forward_ssm_conv_f32(
+ 
+             // TODO: transpose the output for smaller strides for big batches?
+             // d_inner
++#if defined(GGML_SSM_CONV_NC4_RVV)
++            if (nc == 4) {
++                spacemit_kernels::rvv::ssm_conv_nc4(s, c, x, ir, ncs);
++            } else
++#endif
+             for (int i1 = 0; i1 < ir; ++i1) {
+                 // rowwise dot product
+                 // NOTE: not using ggml_vec_dot_f32, because its sum is in double precision
+diff --git a/ggml/src/ggml-cpu/simd-gemm.h b/ggml/src/ggml-cpu/simd-gemm.h
+index 2ebd100..4a7d46a 100644
+--- a/ggml/src/ggml-cpu/simd-gemm.h
++++ b/ggml/src/ggml-cpu/simd-gemm.h
+@@ -112,7 +112,10 @@ static void simd_gemm(
+ #elif defined(GGML_SIMD) && defined(__riscv_v_intrinsic)
+ // RM accumulators + 1 B vector = RM + 1 <= 8  =>  RM <= 7
+ // Microkernel: C[RM x vl] += A[RM x K] * B[K x N]
+-template <int RM>
++// CLEAR seeds the accumulators with zero instead of loading C, so a caller that
++// knows C is being overwritten outright can skip zeroing it first. Same bit
++// pattern as loading a cleared buffer.
++template <int RM, bool CLEAR = false>
+ static inline void rvv_simd_gemm_ukernel(
+     float       * GGML_RESTRICT C,
+     const float * GGML_RESTRICT A,
+@@ -121,14 +124,14 @@ static inline void rvv_simd_gemm_ukernel(
+ {
+     static_assert(RM >= 1 && RM <= 7, "RM must be 1..7 for LMUL=4");
+ 
+-    vfloat32m4_t acc_0 = __riscv_vle32_v_f32m4(C + 0 * N, vl);
++    vfloat32m4_t acc_0 = CLEAR ? __riscv_vfmv_v_f_f32m4(0.0f, vl) : __riscv_vle32_v_f32m4(C + 0 * N, vl);
+     vfloat32m4_t acc_1, acc_2, acc_3, acc_4, acc_5, acc_6;
+-    if constexpr (RM > 1) acc_1 = __riscv_vle32_v_f32m4(C + 1 * N, vl);
+-    if constexpr (RM > 2) acc_2 = __riscv_vle32_v_f32m4(C + 2 * N, vl);
+-    if constexpr (RM > 3) acc_3 = __riscv_vle32_v_f32m4(C + 3 * N, vl);
+-    if constexpr (RM > 4) acc_4 = __riscv_vle32_v_f32m4(C + 4 * N, vl);
+-    if constexpr (RM > 5) acc_5 = __riscv_vle32_v_f32m4(C + 5 * N, vl);
+-    if constexpr (RM > 6) acc_6 = __riscv_vle32_v_f32m4(C + 6 * N, vl);
++    if constexpr (RM > 1) acc_1 = CLEAR ? __riscv_vfmv_v_f_f32m4(0.0f, vl) : __riscv_vle32_v_f32m4(C + 1 * N, vl);
++    if constexpr (RM > 2) acc_2 = CLEAR ? __riscv_vfmv_v_f_f32m4(0.0f, vl) : __riscv_vle32_v_f32m4(C + 2 * N, vl);
++    if constexpr (RM > 3) acc_3 = CLEAR ? __riscv_vfmv_v_f_f32m4(0.0f, vl) : __riscv_vle32_v_f32m4(C + 3 * N, vl);
++    if constexpr (RM > 4) acc_4 = CLEAR ? __riscv_vfmv_v_f_f32m4(0.0f, vl) : __riscv_vle32_v_f32m4(C + 4 * N, vl);
++    if constexpr (RM > 5) acc_5 = CLEAR ? __riscv_vfmv_v_f_f32m4(0.0f, vl) : __riscv_vle32_v_f32m4(C + 5 * N, vl);
++    if constexpr (RM > 6) acc_6 = CLEAR ? __riscv_vfmv_v_f_f32m4(0.0f, vl) : __riscv_vle32_v_f32m4(C + 6 * N, vl);
+ 
+     for (int kk = 0; kk < K; kk++) {
+         vfloat32m4_t b_0 = __riscv_vle32_v_f32m4(B + kk * N, vl);
+@@ -151,7 +154,7 @@ static inline void rvv_simd_gemm_ukernel(
+     if constexpr (RM > 6) __riscv_vse32_v_f32m4(C + 6 * N, acc_6, vl);
+ }
+ 
+-template <int RM>
++template <int RM, bool CLEAR = false>
+ static inline void rvv_simd_gemm_dispatch_tail(
+     float       * GGML_RESTRICT C,
+     const float * GGML_RESTRICT A,
+@@ -162,21 +165,22 @@ static inline void rvv_simd_gemm_dispatch_tail(
+         if (remaining_rows == RM) {
+             int64_t jj = 0;
+             for (; jj + KN <= N; jj += KN) {
+-                rvv_simd_gemm_ukernel<RM>(C + jj, A, B + jj, K, N, KN);
++                rvv_simd_gemm_ukernel<RM, CLEAR>(C + jj, A, B + jj, K, N, KN);
+             }
+             if (jj < N) {
+-                rvv_simd_gemm_ukernel<RM>(C + jj, A, B + jj, K, N, N - jj);
++                rvv_simd_gemm_ukernel<RM, CLEAR>(C + jj, A, B + jj, K, N, N - jj);
+             }
+         } else {
+-            rvv_simd_gemm_dispatch_tail<RM - 1>(C, A, B, K, N, KN, remaining_rows);
++            rvv_simd_gemm_dispatch_tail<RM - 1, CLEAR>(C, A, B, K, N, KN, remaining_rows);
+         }
+     }
+ }
+ 
+ static constexpr int GEMM_RM = 7;
+ 
+-// C[M x N] += A[M x K] * B[K x N]
+-static void simd_gemm(
++// C[M x N] = A[M x K] * B[K x N], C fully overwritten (no pre-clear needed).
++template <bool CLEAR>
++static void simd_gemm_impl(
+     float       * GGML_RESTRICT C,
+     const float * GGML_RESTRICT A,
+     const float * GGML_RESTRICT B,
+@@ -187,17 +191,37 @@ static void simd_gemm(
+     for (; ii + GEMM_RM <= M; ii += GEMM_RM) {
+         int64_t jj = 0;
+         for (; jj + KN <= N; jj += KN) {
+-            rvv_simd_gemm_ukernel<GEMM_RM>(C + jj, A, B + jj, K, N, KN);
++            rvv_simd_gemm_ukernel<GEMM_RM, CLEAR>(C + jj, A, B + jj, K, N, KN);
+         }
+         if (jj < N) {
+-            rvv_simd_gemm_ukernel<GEMM_RM>(C + jj, A, B + jj, K, N, N - jj);
++            rvv_simd_gemm_ukernel<GEMM_RM, CLEAR>(C + jj, A, B + jj, K, N, N - jj);
+         }
+         A += GEMM_RM * K;
+         C += GEMM_RM * N;
+     }
+ 
+     int remaining_rows = M - ii;
+-    rvv_simd_gemm_dispatch_tail<GEMM_RM - 1>(C, A, B, K, N, KN, remaining_rows);
++    rvv_simd_gemm_dispatch_tail<GEMM_RM - 1, CLEAR>(C, A, B, K, N, KN, remaining_rows);
++}
++
++// C[M x N] += A[M x K] * B[K x N]
++static void simd_gemm(
++    float       * GGML_RESTRICT C,
++    const float * GGML_RESTRICT A,
++    const float * GGML_RESTRICT B,
++    int M, int K, int N)
++{
++    simd_gemm_impl<false>(C, A, B, M, K, N);
++}
++
++// C[M x N] = A[M x K] * B[K x N], for a C whose previous contents do not matter.
++static void simd_gemm_nc(
++    float       * GGML_RESTRICT C,
++    const float * GGML_RESTRICT A,
++    const float * GGML_RESTRICT B,
++    int M, int K, int N)
++{
++    simd_gemm_impl<true>(C, A, B, M, K, N);
+ }
+ 
+ #if defined(__GNUC__) && !defined(__clang__)
+diff --git a/ggml/src/ggml-cpu/spacemit/ime.h b/ggml/src/ggml-cpu/spacemit/ime.h
+index 6849dd9..d9fd173 100644
+--- a/ggml/src/ggml-cpu/spacemit/ime.h
++++ b/ggml/src/ggml-cpu/spacemit/ime.h
+@@ -8,6 +8,14 @@ extern "C" {
+ 
+ ggml_backend_buffer_type_t ggml_backend_cpu_riscv64_spacemit_buffer_type(void);
+ 
++/* 该张量在这个 buft 上是否有 repack 后的 kernel 可用（q4_0/q6_k/... + 形状约束）。
++   模型加载时用它决定权重是否落到 SpacemiT buft，而不是靠 supports_op 猜。 */
++bool ggml_backend_cpu_riscv64_spacemit_supports_tensor(const struct ggml_tensor * t);
++
++/* 给「内容在运行时由 preadv 写进来」的张量（LES 专家）挂上 SpacemiT 的
++   repack traits。数据文件必须已经是 IME2 交错布局。成功返回 true。 */
++bool ggml_backend_cpu_riscv64_spacemit_attach_traits(struct ggml_tensor * t);
++
+ void ggml_backend_cpu_riscv64_spacemit_set_numa_thread_affinity(int thread_n);
+ 
+ void ggml_backend_cpu_riscv64_spacemit_clear_numa_thread_affinity_threaded(int thread_n);
+diff --git a/ggml/src/ggml-cpu/vec.h b/ggml/src/ggml-cpu/vec.h
+index 5de9cb5..ec7b6c3 100644
+--- a/ggml/src/ggml-cpu/vec.h
++++ b/ggml/src/ggml-cpu/vec.h
+@@ -124,7 +124,23 @@ inline static void ggml_vec_neg_f16 (const int n, ggml_fp16_t * y, const ggml_fp
+     }
+ }
+ 
+-inline static void ggml_vec_mul_f32 (const int n, float * z, const float * x, const float * y) { for (int i = 0; i < n; ++i) z[i]  = x[i]*y[i];   }
++#if defined(__riscv_v_intrinsic) && defined(GGML_USE_CPU_RISCV64_SPACEMIT)
++// Defined in ggml-cpu/spacemit/ssm_conv_rvv.cpp (built with -ffp-contract=off).
++// One multiply per element, so any vector form is bit-identical to the loop
++// below.
++#ifdef __cplusplus
++extern "C"
++#endif
++void ggml_vec_mul_f32_rvv(const int n, float * z, const float * x, const float * y);
++#endif
++
++inline static void ggml_vec_mul_f32 (const int n, float * z, const float * x, const float * y) {
++#if defined(__riscv_v_intrinsic) && defined(GGML_USE_CPU_RISCV64_SPACEMIT)
++    ggml_vec_mul_f32_rvv(n, z, x, y);
++#else
++    for (int i = 0; i < n; ++i) z[i]  = x[i]*y[i];
++#endif
++}
+ inline static void ggml_vec_mul_f16 (const int n, ggml_fp16_t * z, const ggml_fp16_t * x, const ggml_fp16_t * y) {
+     for (int i = 0; i < n; ++i) {
+         z[i] = GGML_CPU_FP32_TO_FP16(GGML_CPU_FP16_TO_FP32(x[i]) * GGML_CPU_FP16_TO_FP32(y[i]));
+@@ -436,7 +452,30 @@ inline static void ggml_vec_mad_f32(const int n, float * GGML_RESTRICT y, const
+ #endif
+ }
+ 
++#if defined(__riscv_v_intrinsic) && defined(__riscv_zvfh) && defined(GGML_USE_CPU_RISCV64_SPACEMIT)
++// Widening f32 vector version, defined in ggml-cpu/spacemit/ssm_conv_rvv.cpp,
++// which is built with -ffp-contract=off so that mul and add stay separate.
++void ggml_vec_mad_f16_rvv(const int n, ggml_fp16_t * GGML_RESTRICT y, const ggml_fp16_t * GGML_RESTRICT x, const float v);
++#endif
++
++#if defined(__riscv_v_intrinsic) && defined(__riscv_zvfh) && defined(GGML_USE_CPU_RISCV64_SPACEMIT)
++// Widening f32 vector version, defined in ggml-cpu/spacemit/ssm_conv_rvv.cpp,
++// which is built with -ffp-contract=off so that mul and add stay separate.
++#ifdef __cplusplus
++extern "C"
++#endif
++void ggml_vec_mad_f16_rvv(const int n, ggml_fp16_t * GGML_RESTRICT y, const ggml_fp16_t * GGML_RESTRICT x, const float v);
++#endif
++
+ inline static void ggml_vec_mad_f16(const int n, ggml_fp16_t * GGML_RESTRICT y, const ggml_fp16_t * GGML_RESTRICT x, const float v) {
++#if defined(__riscv_v_intrinsic) && defined(__riscv_zvfh) && defined(GGML_USE_CPU_RISCV64_SPACEMIT)
++    ggml_vec_mad_f16_rvv(n, y, x, v);
++    return;
++#endif
++#if defined(__riscv_v_intrinsic) && defined(__riscv_zvfh) && defined(GGML_USE_CPU_RISCV64_SPACEMIT)
++    ggml_vec_mad_f16_rvv(n, y, x, v);
++    return;
++#endif
+ #if defined(GGML_SIMD) && defined(__ARM_FEATURE_SVE)
+     const int sve_register_length = svcntb() * 8;
+     const int ggml_f16_epr = sve_register_length / 16;
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index ebd4e34..72ddb3c 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -900,6 +900,32 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
+         return true;
+     }
+ 
++    // extra buft（SpacemiT repack 等）自己回答「这张量在我这儿有没有 kernel」。
++    // supports_op 走的是没有 buffer 的假张量，问不出这个信息。
++    {
++        static auto extra_supports_fn = []() -> bool (*)(ggml_backend_buffer_type_t, const ggml_tensor *) {
++            ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
++            if (cpu_dev == nullptr) {
++                return nullptr;
++            }
++            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(cpu_dev);
++            if (reg == nullptr) {
++                return nullptr;
++            }
++            return (bool (*)(ggml_backend_buffer_type_t, const ggml_tensor *))
++                ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_buffer_type_supports_tensor");
++        }();
++        const bool extra_ok = extra_supports_fn == nullptr || extra_supports_fn(buft, w);
++        if (getenv("LLAMA_DEBUG_BUFT") != nullptr) {
++            fprintf(stderr, "[buft] %-52s type=%-6s buft=%-22s extra_ok=%d\n",
++                    w->name, ggml_type_name(w->type),
++                    ggml_backend_buft_name(buft), (int) extra_ok);
++        }
++        if (!extra_ok) {
++            return false;
++        }
++    }
++
+     ggml_init_params params = {
+         /*.mem_size   =*/ ggml_tensor_overhead()*8,
+         /*.mem_buffer =*/ NULL,
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index f896b83..2ee3755 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -859,24 +859,18 @@ static buft_list_t make_cpu_buft_list(const std::vector<llama_device> & devices,
+         }
+     }
+ 
+-    // add a host buffer type
+-    // storing the tensors in a host buffer is useful when the processing of large batches
+-    // is offloaded to a GPU device, since it reduces the time spent on data transfers
+-    // generally, this will be done using the first device in the list
+-    // a better approach would be to handle this on a weight-by-weight basis using the offload_op
+-    // function of the device to determine if it would benefit from being stored in a host buffer
+-    if (!no_host) {
+-        for (const auto & dev : devices) {
+-            ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev.dev);
+-            if (buft) {
+-                buft_list.emplace_back(dev.dev, buft);
+-                break;
+-            }
+-        }
+-    }
+-
+     // add extra buffer types
+-    if (use_extra_bufts) {
++    //
++    // 顺序：extra buft 排在 host 之前。CPU-only 推理里 host buft 永远「支持」一切，
++    // 排在前面就会把所有量化权重都截走，SpacemiT 的 repack/IME2 kernel 一次都用不上
++    // （实测整模型都退回 ggml_vec_dot_q4_0_q8_0）。
++    // 具体某张量是否真能放进 extra buft，由 weight_buft_supported 里那个
++    // "ggml_backend_dev_buffer_type_supports_tensor" 判定。
++    static const bool prefer_extra_buft = []() {
++        const char * env = getenv("LLAMA_PREFER_EXTRA_BUFT");
++        return !(env != nullptr && env[0] == '0' && env[1] == '\0');
++    }();
++    if (use_extra_bufts && prefer_extra_buft) {
+         auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+         if (cpu_dev == nullptr) {
+             throw std::runtime_error(format("%s: no CPU backend found", __func__));
+@@ -894,6 +888,22 @@ static buft_list_t make_cpu_buft_list(const std::vector<llama_device> & devices,
+         }
+     }
+ 
++    // add a host buffer type
++    // storing the tensors in a host buffer is useful when the processing of large batches
++    // is offloaded to a GPU device, since it reduces the time spent on data transfers
++    // generally, this will be done using the first device in the list
++    // a better approach would be to handle this on a weight-by-weight basis using the offload_op
++    // function of the device to determine if it would benefit from being stored in a host buffer
++    if (!no_host) {
++        for (const auto & dev : devices) {
++            ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev.dev);
++            if (buft) {
++                buft_list.emplace_back(dev.dev, buft);
++                break;
++            }
++        }
++    }
++
+     // add the CPU buffer type
+     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+@@ -1307,6 +1317,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+     if (cpu_dev == nullptr) {
+         throw std::runtime_error(format("%s: no CPU backend found", __func__));
+     }
++    // CPU-only / host MoE (SpacemiT etc.): expert tensors live on the CPU device, which is
++    // not in the GPU `devices` list above. Register alloc-only there too.
++    if (pimpl->alloc_only_buft.find(cpu_dev) == pimpl->alloc_only_buft.end()) {
++        if (ggml_backend_buffer_type_t buft = make_alloc_only_buft(cpu_dev)) {
++            pimpl->alloc_only_buft.emplace(cpu_dev, buft);
++            LLAMA_LOG_INFO("%s: registered CPU alloc-only buft for MoE experts\n", __func__);
++        }
++    }
+ 
+     // calculate the split points
+     bool all_zero = tensor_split == nullptr || std::all_of(tensor_split, tensor_split + n_devices(), [](float x) { return x == 0.0f; });
+@@ -1747,7 +1765,30 @@ ggml_tensor * llama_model_base::create_expert_tensor_from_manifest(llama_model_l
+             __func__, tn.str().c_str()));
+     }
+ 
+-    return ml.create_tensor_alloc(hparams, it->second, tn.str(), ne, type);
++    ggml_tensor * t = ml.create_tensor_alloc(hparams, it->second, tn.str(), ne, type);
++
++    // 专家文件已经是 IME2 的 32x256 交错布局，把对应 traits 挂上，
++    // MUL_MAT_ID 才会走 SpacemiT 的 gemm kernel 而不是通用 vec_dot。
++    // 形状不支持时 attach 返回 false，张量留在普通 CPU 路径上。
++    static auto attach_traits_fn = []() -> bool (*)(ggml_tensor *) {
++        ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
++        if (cpu_dev == nullptr) {
++            return nullptr;
++        }
++        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(cpu_dev);
++        if (reg == nullptr) {
++            return nullptr;
++        }
++        return (bool (*)(ggml_tensor *))
++            ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_attach_tensor_traits");
++    }();
++
++    if (attach_traits_fn != nullptr && !attach_traits_fn(t)) {
++        LLAMA_LOG_WARN("%s: no SpacemiT kernel for expert tensor '%s' (%s, ne0=%lld ne1=%lld); staying on generic CPU path\n",
++            __func__, tn.str().c_str(), ggml_type_name(type), (long long) ne.begin()[0], (long long) ne.begin()[1]);
++    }
++
++    return t;
+ }
+ 
+ std::string llama_model::arch_name() const {
+diff --git a/src/llama-moe-slot.cpp b/src/llama-moe-slot.cpp
+index 28c7666..32f6920 100644
+--- a/src/llama-moe-slot.cpp
++++ b/src/llama-moe-slot.cpp
+@@ -568,6 +568,11 @@ struct llama_moe_slot_runtime::impl {
+     std::vector<std::vector<int32_t>> predicted;
+     std::mutex pred_mtx;
+ 
++    // 诊断：decode 每层的「实际用到」专家直方图，尺寸 (层数 × n_expert)。
++    // 用来重排 layer_XXX.bin 内部专家顺序，让一 token 的选中项在文件里相邻，
++    // merge-scan 才有可能把多个专家并成一次 preadv。仅在 LLAMA_MOE_EXPERT_HIST 设置时收集。
++    std::vector<uint64_t> exp_hist;
++
+     // 整个进程的完整 I/O 计量（主路径 + 预读），见 readv_span。
+     std::atomic<uint64_t> io_bytes_all{0};
+     std::atomic<uint64_t> io_calls_all{0};
+@@ -1219,6 +1224,24 @@ struct llama_moe_slot_runtime::impl {
+                 cur.n_tokens <= 1 ? n_decode_step : n_prefill_ubatch);
+         }
+         lookahead.report();
++
++        if (!exp_hist.empty()) {
++            const char * hp = std::getenv("LLAMA_MOE_EXPERT_HIST");
++            if (hp != nullptr) {
++                const int32_t nl = (int32_t) (exp_hist.size() / (size_t) n_expert);
++                FILE * hf = std::fopen(hp, "wb");
++                if (hf != nullptr) {
++                    std::fwrite("EXPH", 1, 4, hf);
++                    std::fwrite(&nl, sizeof(int32_t), 1, hf);
++                    std::fwrite(&n_expert, sizeof(int32_t), 1, hf);
++                    std::fwrite(exp_hist.data(), sizeof(uint64_t), exp_hist.size(), hf);
++                    std::fclose(hf);
++                    moe_log("expert histogram: %d layers x %d experts -> %s",
++                            (int) nl, (int) n_expert, hp);
++                }
++            }
++        }
++
+         if (miss_pos_steps > 0) {
+             std::string s;
+             for (int i = 0; i < 16; ++i) {
+@@ -1348,9 +1371,14 @@ struct llama_moe_slot_runtime::impl {
+ #ifndef _WIN32
+         std::lock_guard<std::mutex> lock(fd_mutex);
+         for (const auto & kv : fds) {
++#ifdef F_NOCACHE
+             if (fcntl(kv.second, F_NOCACHE, on ? 1 : 0) != 0) {
+                 moe_log("F_NOCACHE 切换失败: %s", std::strerror(errno));
+             }
++#else
++            (void) kv;
++            (void) on;
++#endif
+         }
+ #endif
+         // 只在每个方向各打一次，避免长会话刷屏。
+@@ -1372,9 +1400,11 @@ struct llama_moe_slot_runtime::impl {
+         const int fd = _open(path.c_str(), _O_RDONLY | _O_BINARY);
+ #else
+         const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
++#ifdef F_NOCACHE
+         if (experts_nocache_desired() && fcntl(fd, F_NOCACHE, 1) != 0) {
+             moe_log("F_NOCACHE 设置失败: %s", std::strerror(errno));
+         }
++#endif
+ #endif
+         if (fd < 0) {
+             throw std::runtime_error(format("failed to open MoE experts file '%s': %s", path.c_str(), std::strerror(errno)));
+@@ -1693,21 +1723,22 @@ struct llama_moe_slot_runtime::impl {
+         // 单线程还有个副作用：pending 是按 expert id 升序构建的，而 experts 是
+         // expert-major（offset = base + expert * stride），所以单线程等于**严格
+         // 顺序读文件**，可能接近顺序读速率（实测比 4 线程的随机交织快）。
++        // Contiguous block per thread, not a strided pick. `pending` is sorted by
++        // expert id, and the file is expert-major, so a block is a sequential
++        // address range: each thread walks forward instead of hopping by n_th
++        // experts every read.
+         if (t.n_th == 1) {
+             for (int i = 0; i < n; ++i) {
+                 read_one(i);
+             }
+         } else {
+-            std::atomic<int> next{0};
+             std::vector<std::thread> threads;
+             threads.reserve((size_t) t.n_th);
+             for (int th = 0; th < t.n_th; ++th) {
+-                threads.emplace_back([&]() {
+-                    for (;;) {
+-                        const int i = next.fetch_add(1, std::memory_order_relaxed);
+-                        if (i >= n) {
+-                            break;
+-                        }
++                const int lo = (int) ((int64_t) n * th / t.n_th);
++                const int hi = (int) ((int64_t) n * (th + 1) / t.n_th);
++                threads.emplace_back([&, lo, hi]() {
++                    for (int i = lo; i < hi; ++i) {
+                         read_one(i);
+                     }
+                 });
+@@ -2419,6 +2450,20 @@ void llama_moe_slot_runtime::process(
+         requested[experts[i]] = 1;
+     }
+ 
++    // 只统计单 token decode：prefill 的 ubatch 内集合接近全集，不能反映热点偏斜。
++    if (expert_ids->ne[1] <= 1 && layer >= 0 && std::getenv("LLAMA_MOE_EXPERT_HIST") != nullptr) {
++        const size_t need = (size_t) (layer + 1) * (size_t) pimpl->n_expert;
++        if (pimpl->exp_hist.size() < need) {
++            pimpl->exp_hist.resize(need, 0);
++        }
++        uint64_t * h = pimpl->exp_hist.data() + (size_t) layer * (size_t) pimpl->n_expert;
++        for (int32_t e = 0; e < pimpl->n_expert; ++e) {
++            if (requested[(size_t) e]) {
++                h[e] += 1;
++            }
++        }
++    }
++
+     if (pimpl->lookahead.enabled && !decode) {
+         pimpl->lookahead.reset();
+     }
+@@ -2586,6 +2631,13 @@ void llama_moe_slot_runtime::process(
+     }
+     pimpl->unique_sum.fetch_add(n_unique, std::memory_order_relaxed);
+ 
++    // Read in expert order. The file is expert-major, so ascending expert ids are
++    // ascending addresses; slots are already fixed above, so this reorders the I/O
++    // and nothing else. See accumulate_runs(), which measures the resulting runs.
++    std::sort(pending.begin(), pending.end(),
++              [](const llama_moe_slot_runtime::impl::pending_install & a,
++                 const llama_moe_slot_runtime::impl::pending_install & b) { return a.expert < b.expert; });
++
+     const llama_moe_slot_runtime::impl::install_timing timing =
+         pimpl->install_pending(state, pending, window_mode);
+     pimpl->install_ns.fetch_add(timing.wall_ns, std::memory_order_relaxed);
+diff --git a/tools/moe/experts.py b/tools/moe/experts.py
+index 697cebf..a596449 100644
+--- a/tools/moe/experts.py
++++ b/tools/moe/experts.py
+@@ -236,7 +236,9 @@ def verify(args: argparse.Namespace) -> int:
+ 
+     with ExitStack() as stack:
+         sources = [stack.enter_context(path.open("rb")) for path in model_paths]
+-        experts: dict[str, Any] = {}
++        # 已打开的专家文件句柄，按 repacked_file 缓存。
++        # 注意别和下面的 manifest 条目混用同一个名字。
++        handles: dict[str, Any] = {}
+         for entry in entries:
+             source = expected_by_name.get(entry["tensor_name"])
+             if source is None:
+@@ -247,18 +249,19 @@ def verify(args: argparse.Namespace) -> int:
+             if args.metadata_only:
+                 continue
+ 
+-            experts = experts.get(entry["repacked_file"])
+-            if experts is None:
+-                experts = stack.enter_context((manifest_path.parent / entry["repacked_file"]).open("rb"))
+-                experts[entry["repacked_file"]] = experts
++            fh = handles.get(entry["repacked_file"])
++            if fh is None:
++                fh = stack.enter_context((manifest_path.parent / entry["repacked_file"]).open("rb"))
++                handles[entry["repacked_file"]] = fh
+             size = entry["bytes_per_expert"]
+             for expert in range(metadata["expert_count"]):
+-                sources[source["source_shard_index"]].seek(source["source_offset"] + expert * size)
+-                experts.seek(entry["repacked_offset"] + expert * entry["expert_stride"])
++                src = sources[source["source_shard_index"]]
++                src.seek(source["source_offset"] + expert * size)
++                fh.seek(entry["repacked_offset"] + expert * entry["expert_stride"])
+                 remaining = size
+                 while remaining:
+                     count = min(8 << 20, remaining)
+-                    if sources[source["source_shard_index"]].read(count) != experts.read(count):
++                    if src.read(count) != fh.read(count):
+                         raise SystemExit(f"byte mismatch for '{entry['tensor_name']}' expert {expert}")
+                     remaining -= count
+ 
