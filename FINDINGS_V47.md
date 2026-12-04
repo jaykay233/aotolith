@@ -2868,3 +2868,49 @@ the fix for it is the GEMM's B-operand blocking (§34 point 2), which means chan
 the microkernel's register blocking rather than the loop that fills its input.
 
 This is adopted: -9.89 s of prefill for no numerical change.
+
+### 35.2 The QK GEMM runs at 98% of DRAM bandwidth, and that is the whole story
+
+§34 point 2 asserted the GEMMs were B-operand bound. With §35's corrected pack cost
+the arithmetic can be closed.
+
+`simd_gemm` blocks M by `RM = 7` (seven `f32m4` accumulators plus one B vector is
+32 registers, the maximum at LMUL=4) and walks all of K for each block, so the B
+operand is re-read once per M-block:
+
+```
+pairs (q-tile, kv-tile)   48960     17 q-tiles x 16 heads, sum(1..17) kv tiles, x 20 calls
+B per pair                4.85 MB   74 M-blocks x 256 k x 64 lanes x 4 B
+B total                   237 GB
+measured QK time          26.88 s
+=> implied bandwidth      8.83 GB/s
+```
+
+The board's measured 8-core DRAM ceiling is 9.0 GB/s (§27). The GEMM is at 98% of
+it, while the FMA units sit at 6.3 of 32 MAC/cycle - 20%. There is no arithmetic
+headroom being lost; the kernel is a bandwidth-bound stream of B re-reads and nothing
+else.
+
+The reason those re-reads miss cache is the scratch footprint, which the `Q_TILE`
+sweep in §32 changed without saying so:
+
+| buffer | bytes per thread |
+|---|---|
+| `Q_q` (512 x 256 f32) | 512 KB |
+| `VKQ32` (512 x 256 f32) | 512 KB |
+| `KQ` (512 x 64 f32) | 128 KB |
+| `K_f32` (64 x 256 f32) | 64 KB |
+| `V32` (64 x 256 f32) | 64 KB |
+| total | **1.31 MB**, 10.5 MB across 8 threads |
+
+10.5 MB is past any cache on this SoC, so a 64 KB `K_f32` tile is evicted between
+M-blocks and every one of the 74 re-reads goes to DRAM. That also explains §32's
+`Q_TILE` result from the other direction: 1024 doubles the first two rows to 2 MB
+per thread and the tile stops surviving even within one M-block sweep.
+
+The actionable consequence is narrow and testable: B is `float`. Keep it `_Float16`
+and the traffic halves to 119 GB (about 13.5 s at the ceiling), and the 8-thread
+B footprint drops to 256 KB, which is small enough to change the outcome rather than
+just improve it. The widening multiply costs roughly 2x per operation, but there is
+5x of unused FMA throughput to spend. That is the next change, and unlike the last
+three it is aimed at a measured bandwidth number rather than at a hypothesis.
