@@ -1954,6 +1954,35 @@ It is 236 experts x 3 GEMMs per layer run at 124 GMAC/s against a 747 GMAC/s eng
 (section 25), and that is where the 28 s of wall time is spent waiting: not on the
 disk, which delivers in 16 s what the engine takes 28 s of stall to consume.
 
+### 27.5.1 The 10k op profile
+
+`GGML_OP_PROFILE=1`, 8511 tokens, one ubatch - the target shape, so this is the
+table to work from rather than the 4k one in §26.1:
+
+| op | calls | time | share | vs 4k share |
+|---|---|---|---|---|
+| `FLASH_ATTN_EXT` | 20 | 119 412 ms | **29.8%** | 17.3% |
+| `MUL_MAT_ID` | 240 | 68 380 ms | 17.0% | 19.2% |
+| `GATED_DELTA_NET` | 60 | 62 973 ms | 15.7% | 17.4% |
+| `MUL_MAT` | 782 | 44 380 ms | 11.1% | 11.7% |
+| `SSM_CONV` | 60 | 32 732 ms | 8.2% | 8.3% |
+| `MAP_CUSTOM1` | 80 | 18 414 ms | 4.6% | 13.7% |
+| `CONCAT` | 60 | 14 231 ms | 3.5% | 4.0% |
+| `ADD` / `UNARY` / `MUL` | 1500 | 10 973 ms | 2.8% | 3.2% |
+| `RMS_NORM` / `ARGSORT` / `ROPE` | 502 | 3 472 ms | 0.9% | 1.2% |
+
+Two shifts from 4k are worth stating. `MAP_CUSTOM1` falls from 13.7% to 4.6% for a
+structural reason, not a fix: at 4k `ub 4096` the 4889 tokens split into two
+chunks, and each chunk re-reads every expert, so 29.6 GB of expert bytes crossed
+the bus for one prefill. At 10k with `ub 10240` there is one chunk and 16.4 GB, so
+the I/O share halves by doing the work in one pass. Its 18.4 s is that 16 s floor
+plus the 2-row first ubatch.
+
+`FLASH_ATTN_EXT` rises to the top because attention is the only op here that grows
+with context: 20 calls of 5.97 s each. At 8511 tokens the causal QK plus PV work is
+about 742 GMAC, which puts it at 6.2 GMAC/s against the ~43 GMAC/s measured for f32
+vector work in §22 - the single largest remaining gap in the profile.
+
 ### 27.6 The budget, restated with the measured device
 
 | | needed for 200 tok/s at 10k | current |
