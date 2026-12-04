@@ -2688,3 +2688,49 @@ affordable at this call frequency.
 The 2% attention gain from 512 against a 19% loss at 1024 is the useful signal
 instead: whatever the sections cost, they are not dominated by a term that keeps
 shrinking as `Q_TILE` grows.
+
+## 33. The K transpose is 3.6% of attention, which closes off loop inversion
+
+§28.1 put `k_repack` at 34.1% of attention at `Q_TILE = 64`, and the planned
+follow-up was to invert the loop nest so a K tile is transposed once per KV tile
+instead of once per q tile (133 times). §32 then swept `Q_TILE`, and the sweep
+argued against that plan without being designed for it: 256 -> 512 halves the
+transpose count *and* the K/V re-read traffic, and bought 2.5% of
+`FLASH_ATTN_EXT`, not the ~13% a 34% share would predict.
+
+Rather than infer from that, the repacks were ablated directly. Each switch runs the
+pack only on the first KV tile and reuses it afterwards. Buffer contents stay finite
+and same-shaped, so softmax and the GEMMs keep their real cost; only the results are
+wrong, which is acceptable in a timing build. `scripts/fa_repack_ablate.py`.
+
+10k prefill, `Q_TILE = 512`, four runs back to back on one machine state:
+
+| ablation | `FLASH_ATTN_EXT` | delta | share of FA | share of prefill |
+|---|---|---|---|---|
+| baseline | 79.31 s | - | - | 21.6% |
+| no K repack | 75.62 s | 3.69 s | 4.7% | 1.0% |
+| no V repack | 76.03 s | 3.28 s | 4.1% | 0.9% |
+| no both | 76.44 s | 2.87 s | 3.6% | 0.8% |
+
+The last row is the load-bearing one: removing both packs costs less time than
+removing either one alone (2.87 s against 3.69 and 3.28). The two costs are largely
+the same cost - both walk the same K/V rows, which are already coming out of memory -
+so they do not add. Genuine repack work is at most 3 s, 3.6% of attention and under 1%
+of prefill.
+
+**Loop inversion is therefore not worth doing.** Its entire target is that K pack:
+even a perfect implementation that made the transpose free would recover ~3.7 s of
+366 s, and it would also delete the 1.4M-tile reuse the current nest gets for free
+from `Q_TILE` amortisation. The 34.1% figure in §28.1 was measured at
+`Q_TILE = 64`, where the transpose count was 4x higher, and it does not describe the
+adopted configuration.
+
+What this also says is that the section shares in §28.1 cannot be rescaled to the
+current tile size - five runs of direct ablation place both packs two orders of
+magnitude below where that table would put them. The remaining ~72 s of the 79 s has
+to be measured, not inferred, and that is what the next ablation does.
+
+Environment note for anyone reproducing this: the SSH connection to the board dropped
+mid-batch twice (exit 255) during these runs, taking a whole 370 s prefill with it.
+`ServerAliveInterval=30` and re-running only the missing configurations is cheaper
+than restarting the batch.
