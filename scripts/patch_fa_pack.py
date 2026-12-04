@@ -116,7 +116,8 @@ def main():
 
     if "--revert" in sys.argv:
         changed = False
-        for new, old in ((DECL_NEW, DECL_ANCHOR), (MASK_NEW, MASK_ANCHOR), (VREPACK_NEW, VREPACK_ANCHOR)):
+        for new, old in ((DECL_NEW, DECL_ANCHOR), (MASK_NEW, MASK_ANCHOR),
+                         (VREPACK_NEW, VREPACK_ANCHOR)):
             if new in src:
                 src = src.replace(new, old, 1)
                 changed = True
@@ -127,7 +128,8 @@ def main():
     if MASK_NEW in src:
         print("already applied")
         return 0
-    for name, anchor in (("decl", DECL_ANCHOR), ("mask", MASK_ANCHOR), ("vrepack", VREPACK_ANCHOR)):
+    for name, anchor in (("decl", DECL_ANCHOR), ("mask", MASK_ANCHOR),
+                         ("vrepack", VREPACK_ANCHOR)):
         if src.count(anchor) != 1:
             print("%s anchor count %d" % (name, src.count(anchor)))
             return 1

@@ -76,7 +76,7 @@ def main():
         print("reverted")
         return 0
 
-    if os.path.exists(NEW_CPP):
+    if NEW_DISPATCH in open(OPS).read():
         print("already installed")
         return 0
 

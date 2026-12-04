@@ -1392,3 +1392,129 @@ this change. The values match the pre-change sweep, so the kernel is worth keepi
 free and exact rather than for a measured end-to-end gain: a decode round is bounded by
 streaming the expert weights, and the `P@V` accumulation it removes is a small share of the
 433 ms of profiled ops per round.
+
+## 23. A lost dispatch, and three measurements that close off the K transpose
+
+### 23.1 The K transpose has a 4096-byte stride, not 256
+
+The tiled loop writes `K_f32[dk*KV_TILE_SZ + tk]`, so §22.2 read the destination
+stride as 256 bytes and blamed that. The source stride is the one that matters
+more: `k` in the tiled function is `ggml_permute(k, 0, 2, 1, 3)` over a KV cache
+of shape `{DK, n_head_kv, n_ctx, n_seqs}`, so the key axis `nbk1` is
+`DK * n_head_kv * 2` = **4096 bytes**. One key's 512-byte row sits in the first
+eighth of its own page, and a tile of 64 keys touches 64 distinct pages.
+
+Getting that wrong the first time cost a wrong number in this file for one round,
+so it is worth stating how it was pinned down: a standalone loop reading a tile at
+stride 4096 reproduces the 141 us/tile that the in-op counter reported, and the
+same loop at stride 512 does not. `scripts/krepack_bench2.cpp`.
+
+### 23.2 Blocked transpose: 12.5x slower, not faster
+
+The first attempt was wrong twice over. It walked blocks of 32 columns and
+gathered each destination column with `vlse16` over 64 lanes at the key stride,
+on the theory that 32 columns would reuse the same 64 cache lines. It also had a
+bytes-versus-floats slip in `dst + (d0 + j)*dstride` that wrote 64 KB past the end
+of the scratch buffer, which is why the first measurement of it (119 s) is void.
+
+Corrected, with the working set at the real 16.8 MB and both forms walking all 64
+tiles of a 4k context, `scripts/krepack_bench2.cpp`:
+
+| form | us/tile |
+|---|---|
+| scalar, rows outer | **13.36** |
+| blocked columns, `vlse16` + `vse32` | 167.55 |
+
+12.5x the wrong way. A strided vector load issues one element access per lane, so
+the vector form issues exactly the 16384 accesses the scalar loop issues, and
+`vlse` has to complete them in order while the scalar loop's strided *stores* are
+absorbed by the store buffer. This is the same conclusion as §22.2 by a different
+route: on this core a strided vector load is the worst way to move a transposed
+matrix. The scalar loop is 3.4x off a pure `memcpy` of the same 64 KB at the same
+working set, so there is not much left in it either.
+
+The remaining way to remove it is to not transpose K at all: transpose Q once per
+q tile (16384 elements, amortised over every KV tile in that row) and let
+`simd_gemm` produce `KQ^T`, since K is then the row-major A operand and `Q^T` is
+the row-major B operand. That needs a 64x64 transpose per KV tile to get back to
+the layout softmax and the PV GEMM want, which is 4x fewer elements than the
+16384 it replaces. Not built yet.
+
+### 23.3 `SSM_CONV` was silently running the generic loop
+
+`ssm_conv_rvv.cpp` is untracked, so restoring `ops.cpp` from git to undo an
+unrelated experiment took its `nc == 4` dispatch with it. The kernel was still
+compiled and still linked; it simply had no callers. Nothing failed, and the only
+symptom was `SSM_CONV` at 74.6 s instead of 17.2 s.
+
+| | `SSM_CONV`, 4k | prefill, 4k |
+|---|---|---|
+| dispatch present | 17.2 s | 210.6 s, 23.21 tok/s |
+| dispatch lost | 74.6 s | 266.3 s, 18.36 tok/s |
+
+4.3x on the op and 21% on prefill, recovered by re-applying one patch. The
+patcher's own guard was the cause: it returned early if
+`spacemit/ssm_conv_rvv.cpp` existed, which is true whenever the kernel is on disk
+regardless of whether `ops.cpp` still calls it. `scripts/patch_ssm_conv_rvv.py`
+now keys off the dispatch text, and `scripts/check_patches.py` checks every
+installed fix by marker so this shows up in one call.
+
+### 23.4 Fusing the gated delta net passes changes nothing
+
+`ggml_compute_forward_gated_delta_net_one_chunk` walks the transposed state four
+times per token, and every one of those walks touches only row `j`:
+
+    row j *= exp(g)            read row, write row
+    delta[j] = dot(row j, k)   read row
+    row j  += delta[j] * k     read row, write row
+    attn[j]  = dot(row j, q)   read row
+
+The state is `S_v*S_v` = 64 KB per head (`ssm.state_size` = 128) and a thread owns
+two heads, so it looked like the state was being pushed out to L2 between passes
+and that finishing a row before moving on would keep its 512 bytes in L1. Built
+with `GGML_GDN_FUSED`, same calls in the same order so the output stays
+bit-identical:
+
+| | `GATED_DELTA_NET`, 4k |
+|---|---|
+| four walks | 35.1 s |
+| one walk | 36.6 s |
+
+No gain, 4% worse. The four walks over 64 KB were already served out of L2 and
+the traffic was never the limit: at 23.21 tok/s the state is re-read 4889 x 16 x 4
+times, which is ~20 GB over 36 s, or 550 MB/s. The loop is bound by the work
+itself, not by where the operand lives. Reverted.
+
+Where that work goes is now clear. `GGML_F32x4` on RVV is `f32m1` with
+`GGML_F32_EPR = 4`, so `ggml_vec_dot_f32` loads 16 bytes per instruction on a
+machine whose registers hold 32. Every 128-element row runs eight such
+instructions per dot and two dots plus a `mad` and a `mul` per row, each as its
+own out-of-line call: 512 calls per token-head. At 23.21 tok/s a row costs about
+312 cycles against roughly 180 for the half-width instructions alone, so call
+overhead and the unused half of each register are both in there.
+
+### 23.5 Where 4k stands
+
+With the dispatch restored, 4k prefill (`-b 4096 -ub 4096`, 8 threads, Q4_0,
+`GGML_OP_PROFILE=1`):
+
+| op | time | share |
+|---|---|---|
+| `MUL_MAT_ID` | 39.6 s | 18.8% |
+| `FLASH_ATTN_EXT` | 39.1 s | 18.6% |
+| `GATED_DELTA_NET` | 35.6 s | 16.9% |
+| `MUL_MAT` | 24.0 s | 11.4% |
+| `SSM_CONV` | 17.2 s | 8.2% |
+| `CONCAT` | 8.3 s | 3.9% |
+| rest | 41.0 s | 19.5% |
+
+210.6 s, 23.21 tok/s. The profiler total equals the unprofiled total, so
+`GGML_OP_PROFILE` costs nothing measurable here. The three biggest entries are
+the three with headroom left: `MUL_MAT_ID` at 127 GMAC/s against a 747 GMAC/s
+engine peak, `FLASH_ATTN_EXT` still carrying a quarter of its time in the K
+transpose, and `GATED_DELTA_NET` on a half-width f32 path.
+
+### 23.6 Precision
+
+`538a01ea67932df3700293ec90255be0` reproduced after every step above, including
+after the `ops.cpp` restore and the dispatch re-install.
