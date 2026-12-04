@@ -2430,3 +2430,38 @@ draft-length policy can change that, because the crossover is at draft 1. The
 correct default for this target is plain decode; `--spec-draft-n-max 10` is only
 right when acceptance is known to be high, which for a served model means
 measuring it per request rather than passing a flag.
+
+### 30.6 Fixing it instead of replacing it: `SSM_CONV` as a blocked transpose
+
+§29.2 left a concrete plan, and it worked. The op reads `s[i1*ncs + tap]` across
+channels, a 16.4 KB stride at prefill, and writes `x[it*nr + i1]` contiguously.
+§20 had already shown that flipping the loops just moves the stride to the write
+side, so the transposition has to happen somewhere.
+
+It happens in a per-thread L1 buffer now. `ssm_conv_nc4_blk` takes 32 channels x
+32 tokens at a time:
+
+- read `BT+3` contiguous floats per channel - one and a bit cache lines,
+- transpose through a 4 KB scratch with a 128 B strided store,
+- write 32 contiguous floats per token row.
+
+All three steps are line-sized. The arithmetic is the generic expression
+`((s0*c0 + s1*c1) + s2*c2) + s3*c3` evaluated per token in the same order, and
+`ssm_conv_rvv.cpp` is compiled with `-ffp-contract=off`, so it is bit-exact by
+construction rather than by luck.
+
+| | before | after |
+|---|---|---|
+| `SSM_CONV` 4k | 17.02 s | **4.96 s** |
+| `SSM_CONV` 10k | 30.84 s | **9.76 s** |
+| 4k prefill | 198.31 s / 26.65 tok/s | **182.36 s / 26.81 tok/s** |
+| 10k prefill | 346.08 s / 24.59 tok/s | **324.02 s / 26.27 tok/s** |
+
+md5 `538a01ea67932df3700293ec90255be0` and `9df75ffe92613a3f028587a53f6e69da`,
+both unchanged. Note the 4k tok/s barely moves despite the 12 s saving: the 4k
+figure is 4 889 tokens over two ubatches and the saving lands almost entirely in
+the second, so tok/s is dominated by the first.
+
+The op is now 9.76 s at 10k against 134 MB in plus 134 MB out, i.e. 2.7 GB/s of
+DRAM traffic, so it is close to the 4.4 GB/s streaming bound and there is little
+left in it.
