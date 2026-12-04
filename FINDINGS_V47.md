@@ -1646,3 +1646,107 @@ running near the engine's issue rate.
 
 `538a01ea67932df3700293ec90255be0` reproduced after the `f32m8` `mul` path and
 after every diagnostic was reverted.
+
+## 25. Four-row MoE batching is 16% faster and not bit-exact
+
+`INTER_SIZE == 256` has no m2 expert kernel, so every row of every expert goes
+through `count_m = 1`: one B tile fetched per row. Grouping four rows per engine
+call (`gemm_kernel_i8i4_hp_m4`, which holds the B tile in registers and runs four
+accumulators against it) is the obvious fix, and `scripts/moe_m4.py` does it by
+gathering four rows of activations, packing them with `quantize_a_4row_i8_hp`,
+running one m4 call, and scattering four outputs.
+
+### 25.1 What it measured
+
+| 4k, `ub 4096` | `MUL_MAT_ID` | prefill | tok/s |
+|---|---|---|---|
+| one row per call | 39.58 s | 205.6 s | 23.78 |
+| four rows per call | **33.1 s** | **202.95 s** | **24.09** |
+
+10k with the same change: 408 s -> 369.6 s, 20.72 -> 23.03 tok/s. `MUL_MAT_ID` is
+a 16.4% cut; the gemm section drops from ~38 s to 17 s because four rows share one
+B fetch.
+
+### 25.2 The section split, and a row count I had to retract
+
+Instrumenting the m4 path gives 257.3 s of thread time (33.1 s wall x 8):
+`gemm` 132.1 s (51.3%), `quant` 77.6 s (30.2%), `gather` 38.1 s (14.8%),
+`scatter` 9.5 s (3.7%), over 9 227 616 group calls.
+
+I first read 37 562 880 row-operations against ~1.56M expected rows as a 24x
+redundancy and reasoned that gather and quant were nested inside the N split.
+That was wrong. The count is exactly
+
+    4889 tokens x 8 experts x 40 layers x 3 matmuls x 8 threads = 37 562 880
+
+so each thread touches each row once for its own N slice, and nothing is
+recomputed. Quant and gather are not redundancy in the m4 path: they are work the
+m1 path does not have, because the m1 path quantizes once in the preamble into
+`quant_a_buffer` and reads quantized rows directly. The m4 path pays them again in
+its own layout. Hoisting the gather out of the N loop would therefore save
+nothing, and the only real lever is to stop paying for a second quantization.
+
+### 25.3 Why it cannot be bit-exact
+
+`quantize_a_4row_i8_hp` sets one scale per 32-wide subblock from the maximum over
+the four rows, and the kernel consumes exactly that one scale: the assembly does
+`flh fa0, 0(t6)` for row 0 and applies the product to all four accumulators. The
+m1 path, `quantize_a_row_i8_hp`, uses each row's own maximum. The two quantize the
+same float activations to different integers, and no downstream factor can undo
+it.
+
+The 5-token standard prompt never forms a four-row group, so `538a01ea` held
+through every m4 run and hid this. A 435-word prompt with `-ub 1024 -n 32` does
+form groups:
+
+| | output md5 |
+|---|---|
+| m1, one row per call | `9df75ffe92613a3f028587a53f6e69da` |
+| m4, four rows per call | `338c543870abfa92565e0e3eb96c8646` |
+
+First difference at byte 3008 of 3167 - inside the last token. Under the
+precision invariant m4 is therefore rejected, and the fast number above is not
+available as configured.
+
+The route that would keep it: the m4 A layout already reserves 8 B per K32
+subblock for **four** fp16 row scales, and the kernel already builds a per-row
+scale product chain. Loading four A scales instead of one, and writing each row's
+own subblock maximum and its own `a_sum`/`scale_avg` trailer, removes the shared
+maximum. That is an assembly change in `gemm_kernel_i8i4_hp_m4` plus a rewrite of
+the 4-row quantizer, and it is the open item.
+
+### 25.4 Two split strategies that lost
+
+Both tried on top of the m4 numbers, both reverted.
+
+| change | `MUL_MAT_ID` | why |
+|---|---|---|
+| B-tile-major loop order | 52.7 s | jumping across 36 KB tiles breaks the hardware stream prefetcher |
+| threads split by expert (`nth_es = nth`) instead of by column | 44.5 s | ~30 experts per thread, uneven row counts, weight stream concentrated |
+
+### 25.5 The working tree lost a file, and it was not the build's fault
+
+`git checkout -- spacemit/ime.cpp` to undo a bad patch anchor also discarded
+uncommitted edits in that file: the two trait entry points
+`ggml_backend_cpu_riscv64_spacemit_{supports_tensor,attach_traits}` and the
+`is_spacemit_weight` helper that `supports_op` uses to decide whether a tensor is
+a SpacemiT weight. The build then failed to link, and re-deriving
+`supports_tensor` from its header comment was not enough: the binary ran, read the
+same expert bytes, and produced `e3820c2a...` instead of `538a01ea...` because op
+routing had changed.
+
+The original file was still at `/tmp/ime.cpp.bak`, and restoring it whole
+reproduced `538a01ea67932df3700293ec90255be0`. `.bak` had 53 changed lines against
+`HEAD`, four more than a diff of the two trait functions would explain - the
+`is_spacemit_weight` path and the `supports_op` rewrites were part of the same
+uncommitted state. Partial reconstruction from a declaration is not a substitute
+for the file, and any patch that reverts a region of this file must target the
+`forward_mul_mat_id` block explicitly (the dense `forward_mul_mat` block carries
+near-identical lines).
+
+### 25.6 State as verified
+
+4k prefill 205.6 s / 4889 tokens / 23.78 tok/s with `MUL_MAT_ID` 39.58 s (19.2%),
+`GATED_DELTA_NET` 35.89 s, `FLASH_ATTN_EXT` 35.74 s, `MUL_MAT` 24.05 s,
+`SSM_CONV` 17.09 s, `CONCAT` 8.33 s. md5 `538a01ea67932df3700293ec90255be0`, m4
+reverted, trait hooks and `is_spacemit_weight` in place.
