@@ -1752,3 +1752,102 @@ near-identical lines).
 `GATED_DELTA_NET` 35.89 s, `FLASH_ATTN_EXT` 35.74 s, `MUL_MAT` 24.05 s,
 `SSM_CONV` 17.09 s, `CONCAT` 8.33 s. md5 `538a01ea67932df3700293ec90255be0`, m4
 reverted, trait hooks and `is_spacemit_weight` in place.
+
+## 26. The whole-op profile, and three ceilings that are not in the kernels
+
+Section 24.6 reasoned about the target from the GEMM rate alone. The full op list
+adds one row that never appeared in any earlier table, and two structural facts
+that cap what op-level work can reach.
+
+### 26.1 The full 4k op profile
+
+`GGML_OP_PROFILE=1`, 4889 tokens, `ub 4096`, m1 path, 205.6 s:
+
+| op | calls | time | share | per call |
+|---|---|---|---|---|
+| `MUL_MAT_ID` | 360 | 39 584 ms | 19.2% | 110.0 ms |
+| `GATED_DELTA_NET` | 90 | 35 893 ms | 17.4% | 398.8 ms |
+| `FLASH_ATTN_EXT` | 30 | 35 740 ms | 17.3% | 1191.3 ms |
+| `MAP_CUSTOM1` | 120 | **28 269 ms** | **13.7%** | **235.6 ms** |
+| `MUL_MAT` | 1173 | 24 055 ms | 11.7% | 20.5 ms |
+| `SSM_CONV` | 90 | 17 089 ms | 8.3% | 189.9 ms |
+| `CONCAT` | 90 | 8 325 ms | 4.0% | 92.5 ms |
+| `UNARY` | 510 | 2 051 ms | 1.0% | 4.0 ms |
+| `ADD` | 1290 | 2 604 ms | 1.3% | 2.0 ms |
+| `MUL` | 450 | 1 818 ms | 0.9% | 4.0 ms |
+| `RMS_NORM` | 573 | 1 283 ms | 0.6% | 2.2 ms |
+| `GLU` | 240 | 556 ms | 0.3% | 2.3 ms |
+| `ARGSORT` | 120 | 605 ms | 0.3% | 5.0 ms |
+| `MAP_CUSTOM1`'s neighbour `GET_ROWS` | 486 | 65 ms | 0.03% | 0.1 ms |
+
+`MAP_CUSTOM1` is the MoE slot manager (`llama_moe_slot_runtime::build_slot_ids_tensor`
+-> `ggml_map_custom1`, `n_tasks = 1`). It is the fourth largest op and it is
+**single-threaded**: 28.3 s of a 205.6 s run during which seven of the eight cores
+have nothing to do. Its two reported components are `pmgmt` 14.0 s (CPU inside
+`process()`) and `pread_wall` 14.3 s (the one compute thread waiting for the six
+reader threads).
+
+That also corrects a claim I made from the byte count alone. I had said I/O was
+"not on the critical path" because `pread_wall` is 14.3 s of 205 s. It is on the
+critical path: it is 14.3 s of hard stall, not overlapped work, because prefill has
+no lookahead prefetch. `lookahead_step = enabled && decode` gates the prefetcher to
+decode, and its window is `kMaxDepth = 16` experts with a 2 x depth ping-pong -
+built for a token's 8 selected experts, not for a prefill layer's 236. Hiding that
+14.3 s needs a separate mechanism, not a knob.
+
+### 26.2 Sixteen cores are not available
+
+`/proc/cpuinfo` reports two clusters: cores 0-7 `spacemit,x100`, cores 8-15
+`spacemit,a100`, and the run logs `num_cores: 16, num_perfer_cores: 8,
+cpu_mask: ff00`. Only eight cores are in the mask and `6.50 / 8 CPUs utilized`.
+
+The reason they cannot be combined is in `ime_env.cpp`:
+
+    use_ime1 = (arch == a60 || arch == x100);
+    use_ime2 = (arch == a100);
+
+These are mutually exclusive: the x100 cluster runs IME1 kernels over an IME1 B
+layout, the a100 cluster runs IME2 over an IME2 layout, and the selected arch fixes
+`cpu_mask` (and therefore which cores the engine kernels and the f32 RVV paths run
+on). `SPACEMIT_PERFER_CORE_ID` only reorders cores within the selected arch and
+`GGML_ABORT`s on an arch mismatch. So there is no 16-core configuration: the
+machine's other eight cores - the faster ones, at 2.2 GHz - cannot add engine
+throughput to an IME2 run, and nothing in this profile can be made 2x by using
+them.
+
+### 26.3 Expert reads are already minimal, and the three matmuls do not re-read
+
+Two hypotheses about the 28.3 s, both tested and both false.
+
+No spare reads. `[moe-ssd]` at 4k reports `miss=9432` over 40 layers with
+`unique/l=236`, and `bytes=15916 MiB`, which is 40 x 256 x 3 x 0.5 MB - the full
+expert set exactly once per layer. `runs=9391 avg_run=1.0 zerocopy=100%`: reads are
+already one expert each straight into the slot, and there is no second pass to
+remove. `miss=9432` is close to `unique/l x layers = 9440`, so the bank does hold
+an expert across the three matmuls of its layer; the `hit=0` in the same line is a
+counter the shared-bank prefill path never increments, not a cache that misses.
+
+No repeated id scan either. The tempting story was that gate, up and down hand
+`process()` the same id tensor, so a memo would cut 14 s of scanning to a third.
+Instrumenting the input (`LLAMA_MOE_ID_DIAG`) shows `MAP_CUSTOM1` fires **once per
+layer per chunk**, not three times: 120 calls is 3 chunks x 40 layers, and at
+512 tokens with `ub 1024` it is exactly 1 call per layer with `rows=2, ne0=8`. The
+three matmuls share one call. So the 14.0 s is 120 x 117 ms of irreducible
+single-threaded work over 32 768 ids per call, with no duplicate to remove.
+
+Where inside those 117 ms it goes is not established. `clear_layer_cache` only
+touches a 640-entry and a 256-entry int array, so it is not that; the two reported
+numbers do not compose into 28.3 s on their own, so a section timer inside
+`process()` is the next measurement rather than a change.
+
+### 26.4 What this leaves
+
+4k is 205.6 s = 23.78 tok/s. The four largest ops are `MUL_MAT_ID` 19.2%,
+`GATED_DELTA_NET` 17.4%, `FLASH_ATTN_EXT` 17.3% and `MAP_CUSTOM1` 13.7%. Three of
+the four have been measured to their per-op ceiling already (sections 22 and 24),
+the fourth is single-threaded and unexamined. `MUL_MAT_ID` cannot improve without a
+new engine kernel (section 25.3), and no op-level change reaches 200 tok/s, which
+needs 4.9 ms per token at 10k against the 42 ms this build spends at 4k.
+
+Precision: `538a01ea67932df3700293ec90255be0`, re-verified after the diagnostics
+above were reverted.
