@@ -2538,3 +2538,96 @@ stream at the board's measured 4.4 GB/s. The work above is what remains reachabl
 memory-shaped ops that were 20x off their streaming bound were brought to ~2.7 GB/s
 of it, and the ops that are genuinely arithmetic-bound were left alone because
 each attempt to rearrange them made them slower.
+
+## 31. Three ways to restructure the MoE GEMM, and why the current one wins
+
+`MUL_MAT_ID` is the second largest op at 10k (68.2 s, 21.0%) and runs at 125 GMAC/s
+against dense `MUL_MAT`'s 365. The prefill path in `spacemit/ime.cpp` explains the
+shape: it splits the pool across *output columns* (`nth_es = 1`, `nth_n = nth`) and
+then walks every assigned token one at a time, calling
+
+```c
+gemm_kernel(b_blk_len, a_token, src0_cur, b_col_zp, dst_token, 1,
+            src0_cur_end - src0_cur_start, b_k_blks, ne01);
+```
+
+so each call is a single-row GEMV over `ne01 / nth = 64` of the expert's 512 output
+rows. `moe_gemm_kernel_m2` would batch two rows, but it is only installed when
+`INTER_SIZE != 256`; the Q4_0 `_hp` path this build uses gets `nullptr` and always
+takes the per-token branch.
+
+Three restructurings were tried at 4k (`ub 4096`, `-n 1`, so the figure is one
+number for the whole 4 889 tokens). Every one is bit-exact: each output element
+stays a single dot product over K with the same operands, and only the order in
+which independent elements are produced changes. All three were confirmed with
+both md5 anchors before the timing was read.
+
+| layout | `ncols` per call | `MUL_MAT_ID` | prefill |
+|---|---|---|---|
+| current: split columns, token inner | 64 | **39.36 s** | **185.6 s / 26.34 tok/s** |
+| column block outermost | 32 | 52.52 s | 196.1 s / 24.93 tok/s |
+| split tokens, do not split columns | 512 | 69.15 s | 213.4 s / 22.91 tok/s |
+
+### 31.1 The column-block-outer falsification
+
+The hypothesis was that the per-token call re-reads the thread's whole 73.7 KB
+weight slice (64 rows x 1152 B) on every token, so for one expert with 266 assigned
+tokens at 10k that slice is walked 266 times. Hoisting a 32-row block (36.9 KB)
+outside the token loop would let it stay in L1.
+
+It is 33% slower, which is the informative part. Halving `ncols` from 64 to 32 and
+doubling the call count costs 1.33x, so with a cost model `T = fixed + a*ncols`:
+
+```
+2 (f + 32a) / (f + 64a) = 1.33   ->   f ~ 32a
+```
+
+At `ncols = 64` that puts one third of the call's time in fixed cost. The panel is
+also not being re-read from DRAM - the whole run moves 16.4 GB while the
+re-read model implies ~100 GB - so the redundancy was already absorbed by L2 and
+there was nothing for the hoist to save.
+
+### 31.2 The token-split falsification, and the limit of the cost model
+
+Taken naively, `f ~ 32a` says: raise `ncols`. Splitting tokens instead of columns
+gives every call the full `ne01 = 512` rows (`f / (f + 512a)` = 6% instead of 33%)
+while still leaving all eight threads on the *same* expert, so its repacked weights
+stay shared in L2. That sharing is what the earlier thread-split-by-expert attempt
+(§25, 33.1 -> 44.5 s) destroyed: eight threads on eight experts is a 4.7 MB working
+set.
+
+It is 1.76x slower. So the cost model is wrong, and the reason is visible in the one
+thing the three rows of the table actually vary. With the current layout the eight
+threads read eight *disjoint* eighths of the expert panel at once, and together they
+pull the whole 589 KB as one coalesced sweep. With the column block outermost they
+cover half the panel and revisit the boundary twice as often. With the token split
+all eight threads read the *same* 589 KB simultaneously at different token offsets,
+so the memory system sees eight interleaved streams over one buffer.
+
+Same aggregate bytes in all three cases; only the stream structure differs. The
+current layout already has the best one, and per-call fixed cost is not the lever -
+whatever `a` and `f` really are, they are not separable the way the two-parameter
+model assumes.
+
+### 31.3 Where this leaves the op
+
+`MUL_MAT_ID` is at 125 GMAC/s because a single-row GEMV is what the engine is being
+asked for, and §25 already measured the ceiling on batching those rows: four rows
+gathered into one `m4` call reached only 1.16x, and it was not bit-exact because
+`quantize_a_4row_i8_hp` shares one max across the four rows. A per-row-scale variant
+would need four packed scale operands and four scale-product chains in the inner
+loop, which is a rewrite of the assembly rather than an extra load, and this
+section's result puts its expected value at roughly 10 s out of 325 s.
+
+The three falsifications are worth keeping as a unit: they rule out both of the
+cheap mechanisms (panel reuse, call amortisation) and leave only the expensive one,
+which is already measured at 1.16x.
+
+Environment note found while looking at this: `spine_mem_pool.cpp` opens
+`/dev/tcm_sync_mem`, which does not exist on this board - only `/dev/tcm` (char
+10:260) does, and it opens, mmaps and round-trips a write correctly. The library's
+TCM staging paths are therefore all dead here and every MoE call reads its panel
+from cache, which is consistent with the re-read being absorbed by L2 rather than
+DRAM. The name is not interchangeable: `/dev/tcm_sync_mem` is the sync/shared
+region the barrier pool wants (512 KB, and failing it falls back to heap without
+affecting the GEMM), while the weight staging wants the driver's own TCM geometry.
