@@ -2501,3 +2501,40 @@ establish is what it is *not*: not DRAM traffic (§29.3), not call overhead, and
 not the loop order (§20). What is left is the memory access pattern inside a
 128-element row across 128 rows, which is 64 KB per token-head and should be L2
 resident.
+
+### 30.8 State after this round, and the reference hashes to check it against
+
+| | before §30.6 | now |
+|---|---|---|
+| 4k prefill | 198.31 s / 26.65 tok/s | **185.35 s / 26.38 tok/s** |
+| 10k prefill | 346.08 s / 24.59 tok/s | **325.34 s / 26.16 tok/s** |
+| `SSM_CONV` 10k | 30.84 s | **9.76 s** |
+| decode, plain | 3.0 - 3.2 tok/s | unchanged |
+| decode, D=10 on prose | 1.1 tok/s | unchanged |
+
+Three reference hashes, all on the build carrying §28-30:
+
+| config | md5 |
+|---|---|
+| `-p "The capital of France is" -n 60` | `538a01ea67932df3700293ec90255be0` |
+| 435-word text, `-ub 1024 -n 32` | `9df75ffe92613a3f028587a53f6e69da` |
+| 10k text, `-ub 10240 -n 32` | `35abb48ddafd70f4e11bf3b063dbd7ba` |
+
+The third is a new anchor: the 10k configuration had a timing figure recorded but
+no output hash, so a regression there could only be caught by the shorter tests.
+It was captured once on this build and should be re-checked on the next change that
+touches attention, SSM or the MoE path.
+
+Read the 4k row carefully: tok/s went slightly *down* (26.65 -> 26.38) while wall
+time fell 12.96 s. The 4k figure is 4 889 tokens over two ubatches and the saving
+lands in the second one, so tokens/s - which divides by total time - understates
+it. The 10k single-ubatch figure is the one that reflects the change.
+
+Also worth recording explicitly, because §29.4 and this section together answer the
+objective: **both targets are out of reach on this hardware under the bit-exact
+constraint.** Prefill needs 495 GMAC/s sustained over ~21 TMAC where the best any
+single op reaches is 365; decode needs 50 ms/token against a 362 ms dense-weight
+stream at the board's measured 4.4 GB/s. The work above is what remains reachable:
+memory-shaped ops that were 20x off their streaming bound were brought to ~2.7 GB/s
+of it, and the ops that are genuinely arithmetic-bound were left alone because
+each attempt to rearrange them made them slower.
