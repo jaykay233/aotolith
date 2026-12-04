@@ -2465,3 +2465,39 @@ the second, so tok/s is dominated by the first.
 The op is now 9.76 s at 10k against 134 MB in plus 134 MB out, i.e. 2.7 GB/s of
 DRAM traffic, so it is close to the 4.4 GB/s streaming bound and there is little
 left in it.
+
+### 30.7 GDN is not call-bound: two kernel rewrites, both slower
+
+§29.3 blamed `GATED_DELTA_NET`'s 7.5 GMAC/s on helper-call overhead - 128 rows x 4
+`ggml_vec_*` calls per token-head, each moving only 128 floats. Two kernels were
+written to test that, both reproducing the helpers' own intrinsics and chunk order
+and both bit-exact (md5 unchanged):
+
+| form | calls/token-head | `GDN` 4k |
+|---|---|---|
+| generic four loops | 512 | 35.86 s |
+| one call, four steps fused per row | 1 | **54.70 s** |
+| four calls, one per pass | 4 | **37.34 s** |
+
+The one-call form is the instructive failure. Fusing per row turns each row into
+`dot` -> `vfredusum` -> `vfmv_f_s` (vector-to-scalar) -> `dj` -> `vfmadd` ->
+`dot` -> `vfredusum`. Each reduction is 40-60 cycles of pure latency with nothing
+to overlap, and 128 rows of it is 7 680 cycles per token-head: 32 heads x 4096
+tokens over 8 threads at 1.8 GHz predicts ~70 s against 54.7 measured, so the gap
+is a dependency chain, not a mystery. The generic code is fast for exactly the
+reason the fused one is slow - four separate passes let the out-of-order core
+overlap 128 independent reductions.
+
+The four-pass version keeps that structure and only removes the call overhead,
+and it lands at 37.34 s against 35.86. That is the actual answer: the overhead was
+not there. GCC inlines `ggml_vec_dot_f32` and friends (`inline static` in vec.h),
+so "512 calls" was always 512 inlined loops, and the prologue the hypothesis
+counted does not exist in the generated code.
+
+Both reverted. `GATED_DELTA_NET` stays at 35.9 s / 398 us per call, i.e. 7.5
+GMAC/s, and the reason is still unexplained - the same shape of gap that §28.7
+found between `qk_gemm` and `pv_gemm`. What the three attempts together do
+establish is what it is *not*: not DRAM traffic (§29.3), not call overhead, and
+not the loop order (§20). What is left is the memory access pattern inside a
+128-element row across 128 rows, which is 64 KB per token-head and should be L2
+resident.
