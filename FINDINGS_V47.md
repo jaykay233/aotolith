@@ -2388,3 +2388,45 @@ Decode's 50 ms budget against a 362 ms dense-weight stream is the harder of the
 two. It improves only by amortising the stream over more accepted tokens, which
 is a speculative-decoding scheduling problem, and the acceptance measured on
 ordinary text is 0-2 in 10.
+
+### 30.5 An adaptive draft length, tried twice and removed both times
+
+§30.2 says the draft length has to follow acceptance rather than sit at the
+configured maximum. Making that happen is a slot-level AIMD rule: grow by one on
+a fully accepted round, halve on a round that accepts nothing, otherwise settle
+at the acceptance just seen. Implemented in `server_slot` and read back through
+`get_n_draft_max()`, which already existed as the per-round cap hook.
+
+Both variants measured, prompt `"One two three four five six seven eight nine
+ten"`, `-n 128`, and the Paris control for the high-acceptance case:
+
+| variant | prose tok/s | Paris tok/s |
+|---|---|---|
+| plain, no draft | 3.0 - 3.2 | 4.1 - 4.8 (D=10) |
+| fixed D=10 | **1.1** | 4.1 - 4.8 |
+| AIMD, clamp at 1 | 1.5 | 4.2 |
+| AIMD, allowed to reach 0 + probe every 8 rounds | **1.7** | 4.0 |
+
+The first version keeps speculation on and only shrinks it. That cannot work,
+and the sweep in §30.2 says why: draft 1 is already break-even on prose (2.9 vs
+2.9), so any round that drafts at all costs what it saves. The gain over fixed
+D=10 is real but the result is still worse than not speculating.
+
+The second version lets the cap reach 0, which makes `get_n_draft_max()` return 0
+and the decode loop take the plain path, plus a one-token probe every 8 rounds so
+a predictable stretch is picked up again. Measured 1.7, not the ~3.0 that "off
+when unproductive" predicts. The reason is in the growth rule: a probe that
+accepts its single token satisfies `acc == drafted`, which grows the cap back to
+2, 3, 4..., so the rule keeps climbing back into drafts that collapse. Removing
+growth entirely would fix that but leaves the rule unable to track a genuinely
+high-acceptance stretch, i.e. it stops being adaptive.
+
+Both reverted. `tools/server/server-context.cpp` is back to pristine and the
+build re-verified: prose 3.0 - 3.2 tok/s, md5 `538a01ea...`.
+
+What the evidence supports is narrower than an algorithm: **speculation pays on
+the prompt it was tuned on and costs 2.6x on ordinary continuation**, and no
+draft-length policy can change that, because the crossover is at draft 1. The
+correct default for this target is plain decode; `--spec-draft-n-max 10` is only
+right when acceptance is known to be high, which for a served model means
+measuring it per request rather than passing a flag.
