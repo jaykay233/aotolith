@@ -1624,11 +1624,13 @@ bit-exact, and other call sites get it.
 
 Two things follow. First, expert reads are 30.5 GB and the 169.5 s of `pread` is
 the *sum over the IO threads*: wall cost is ~32 s of 220 s, or 15%, which is
-953 MB/s against a 3.32 GB/s device. Second, `avg_run = 1.00` means each `pread`
-fetches exactly one expert, so there is no coalescing to be had from batching the
-submission. A queue depth that reaches device peak would take that 32 s to about
-9 s, which is worth 11% of prefill and considerably more of decode, where the
-same code streams weights every token.
+953 MB/s. Second, `avg_run = 1.00` means each `pread` fetches exactly one expert,
+so there is no coalescing to be had from batching the submission.
+
+**Corrected in §27.2:** the 953 MB/s is not 29% of a 3.32 GB/s device. The device
+does ~1.05 GB/s total, measured at 1, 6 and 16 concurrent streams and at 1 MiB and
+4 MiB block sizes, so this read is already at the device ceiling and the 11% that
+queue depth was expected to recover does not exist.
 
 ### 24.6 Where 4k stands
 
@@ -1851,3 +1853,116 @@ needs 4.9 ms per token at 10k against the 42 ms this build spends at 4k.
 
 Precision: `538a01ea67932df3700293ec90255be0`, re-verified after the diagnostics
 above were reverted.
+
+## 27. The expert read is already at the device ceiling, and the MoE stall is 100% of it
+
+Section 26.1 left the slot manager as the one large op not yet broken down, and
+flagged I/O as a stall rather than overlapped work. Both are now settled, and one
+of them overturns a premise this document has carried since §2.
+
+### 27.1 `install` is 99.94% of the stall, and it is the read
+
+`LLAMA_FW_PROBE=1` prints `moe / readids / install / writeids` per forward. For a
+541-row prefill ubatch:
+
+| section | time |
+|---|---|
+| `moe` (whole `process()`) | 13 378.9 ms |
+| `install` (the expert read) | **13 371.0 ms** |
+| `readids` | 0.96 ms |
+| `writeids` | 0.65 ms |
+
+So the 13.7 s I earlier guessed was bookkeeping does not exist: `install` is the
+read, and `readids` plus `writeids` are under 2 ms. There is no CPU bookkeeping
+worth attacking. `pmgmt` in the `[moe-ssd]` line is `process_ns`, the whole
+callback, so `pmgmt 401.8 + 14026.1 + 13565.9 = 27 993.8 ms` is the same 28.3 s as
+`MAP_CUSTOM1` - the two numbers were never separate costs, and §26.1's split of
+"14.0 s CPU plus 14.3 s waiting" was wrong. It is one read, 28 s long.
+
+### 27.2 The device is 1.05 GB/s, not 3.32
+
+§2 measured 3165 MiB/s with fio at `direct=1, 1 MiB sequential`. That number is not
+what this file gets. Measured directly on the expert files, total bytes over wall:
+
+| streams | block size | aggregate |
+|---|---|---|
+| 1 | 1 MiB | 1.1 GB/s |
+| 6 | 1 MiB | 1.037 GB/s |
+| 6 | 4 MiB | 1.002 GB/s |
+| 16 | 1 MiB | 1.028 GB/s |
+
+1, 6 and 16 concurrent readers all land on ~1.03-1.1 GB/s, and block size does not
+move it. The ceiling is the device, not the submission, so the plan in §24.5 - raise
+queue depth to reach 3.32 GB/s and take 32 s to 9 s - is not available. The loader's
+1058 MiB/s is the device's 100%.
+
+Consequence for the budget: 10k prefill reads 16 834 MiB, which is 16 s at this
+ceiling and cannot be reduced except by reading fewer bytes.
+
+### 27.3 Sorting the reads cuts syscalls 8x and buys nothing
+
+`accumulate_runs` assumes `pending` is built in ascending expert order. It is not:
+the loop walks `(rank, row)` positions, so neighbours are ranks of one row. The
+feasibility counter had been reporting the consequence all along - `avg_run = 1.00,
+max_run = 2, syscalls = 99.6% of experts` - one pread per expert.
+
+Sorting `pending` by expert id before install is safe by construction: slots are
+assigned before the list is built and `slots[pos]` is already written, so every
+expert still lands in the slot it had. Threads also had to stop taking work with a
+strided `fetch_add` and each take a contiguous block, or six threads would walk six
+interleaved sequences.
+
+| | `avg_run` | `max_run` | syscalls |
+|---|---|---|---|
+| scan order | 1.00 | 2 | 99.6% |
+| sorted (512 tok) | 4.47 | 59 | 22.4% |
+| sorted (4k) | 6.17 | 103 | 16.2% |
+| sorted (10k) | 8.22 | 114 | 12.2% |
+
+Prefill did not move: 205.9 s against 205.6 s at 4k, inside the 3-5% drift. That is
+the clean falsification - if the read were submission-bound, 8x fewer syscalls
+would show. It is bandwidth-bound, per §27.2.
+
+The change is kept because it is bit-exact and strictly reduces syscall pressure,
+not because it measures faster.
+
+### 27.4 Prefetch does not help, because there is no idle bandwidth
+
+`install` is fully serialized with compute: 28 s during which seven cores wait. The
+natural fix is to read the next layer while this one computes. `posix_fadvise(fd, 0,
+0, POSIX_FADV_WILLNEED)` on the next enabled layer's file is the cheapest form - a
+kernel hint, no slots, no locks, no arithmetic.
+
+| 4k prefill | wall |
+|---|---|
+| no hint | 205.6 s |
+| `LLAMA_MOE_FADVISE=1` | **207.8 s** |
+
+Slightly worse. The reason is §27.2: the device is already saturated by the current
+layer's read, so the prefetch has no spare bandwidth to use and only competes with
+the read it was meant to hide. Overlap can only help when the device has headroom,
+and this one does not. Reverted.
+
+### 27.5 Where the MoE problem actually stands
+
+At 10k, one ubatch: prefill **396.1 s / 8511 tokens / 21.49 tok/s**, expert bytes
+16 834 MiB, so ~16 s of the 396 s is I/O at the device ceiling and ~380 s is
+compute. moe md5 `538a01ea67932df3700293ec90255be0` re-verified on the final build.
+
+The MoE stall therefore has no I/O component that any scheduling change can remove.
+It is 236 experts x 3 GEMMs per layer run at 124 GMAC/s against a 747 GMAC/s engine
+(section 25), and that is where the 28 s of wall time is spent waiting: not on the
+disk, which delivers in 16 s what the engine takes 28 s of stall to consume.
+
+### 27.6 The budget, restated with the measured device
+
+| | needed for 200 tok/s at 10k | current |
+|---|---|---|
+| total for 8511 tokens | 42.5 s | 396.1 s |
+| expert I/O floor | 16 s (device, immovable) | 16 s |
+| compute | 26.5 s | 380 s |
+
+Expert I/O alone is 38% of the entire 200 tok/s budget. Even with compute free, one
+thread's worth of expert streaming at the measured ceiling would be 16 s of a 42.5 s
+target, and compute would have to run at 14x its current rate to fit. That is the
+honest shape of the remaining gap: not a tuning problem in this loader.
