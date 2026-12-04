@@ -2179,3 +2179,116 @@ re-reads `KQ` eight times at `N = 256`), so the obvious traffic explanation poin
 wrong way. This is the same kind of unexplained 2-3x that §24 found in GDN and §28.2
 found in the K repack, and like those it is not something a constant fixes. It is the
 next thing to measure rather than guess at.
+
+## 29. The full op profile, and what it says about the target
+
+### 29.1 Shape-keyed profile
+
+`GGML_OP_PROFILE=1` only totals by op, which hid the reason `MUL_MAT` looked
+slow (61 GMAC/s by my own arithmetic) while `MUL_MAT_ID` looked fast. Adding the
+shape to the key (`scripts/op_profile_shape.py`, on with
+`GGML_OP_PROFILE_SHAPE=1`) shows the spread inside one op.
+
+4k run, 4 889 tokens in two ubatches, 201 s total:
+
+| op | shape | calls | time |
+|---|---|---|---|
+| `GATED_DELTA_NET` | f32 w=128x16 -> 4096x**4224** | 30 | **30.1 s** |
+| `MUL_MAT_ID` | q4_0 w=2048x512 -> 512x8x4096 | 80 | 21.8 s |
+| `FLASH_ATTN_EXT` | f32 -> 256x16x4096 | 10 | 20.3 s |
+| `MAP_CUSTOM1` | i32 8x4096 / 8x793 | 80 | 30.4 s |
+| `SSM_CONV` | f32 w=**4099**x8192 -> 8192x4096 | 30 | 12.9 s |
+| `MUL_MAT` | q4_0 w=2048x**8192** -> 8192x4096 | 40 | 7.5 s |
+| `MUL_MAT` | q4_0 w=4096x2048 -> 2048x4096 | 40 | 4.0 s |
+| `CONCAT` | f32 w=3x8192 -> 4099x8192 | 30 | 7.2 s |
+| `MUL_MAT` | f32 w=2048x256 -> 256x4096 | 40 | 3.1 s |
+
+The shapes also pin down the architecture, which the earlier sections guessed at:
+`SSM_CONV`'s 8192 is d_inner, `GDN`'s 4224 = 4096 + 128 is `S_v*(H*n_tokens)` +
+`S_v*S_v*H`, so `S_v = 128, H = 32`. 10 full-attention layers and 30 GDN layers
+add to the 40 this build reports.
+
+The `MUL_MAT` conclusion from §28.7 does not survive this: at 218 GMAC/s the op
+average is dragged down by genuinely small shapes (`w=2048x256` at 27 GMAC/s),
+and its large Q4_0 shapes run at 344-365 GMAC/s. That is the best rate anything
+in this build reaches, so §28.7's "the two GEMMs differ by 2x with identical
+shapes" is an attention-local effect, not a `simd_gemm` property.
+
+### 29.2 `SSM_CONV` is a strided gather, 20x off a streaming bound
+
+`w=4099x8192` is 134 MB and each call takes 430 ms, i.e. 313 MB/s. The op reads
+row `i` of a `[d_conv-1+n_t][d_inner]` tensor, so consecutive channels sit
+`ncs*4 = 16.4 KB` apart: every token touches 8192 separate cache lines and uses
+16 bytes of each. A 16-float line covers tokens `t..t+11` for one channel, so the
+lines are reusable across tokens only if the whole 512 KB of them stays in L2.
+
+Both loop orders were already tried (§20) and row-outer is slower, because the op
+is a transpose: `src0` is token-fastest and `dst` is channel-fastest, so one side
+is always strided. What has not been tried is tiling it as a real transpose - read
+a `[16 tokens][64 channels]` block contiguous per channel into a 4 KB scratch,
+swap it, write 16 rows of 64 contiguous floats. That makes both sides
+cache-line-sized, and the streaming bound for 134 MB in plus 134 MB out is ~27 ms
+against the measured 430 ms.
+
+### 29.3 Fusing the four GDN passes is falsified: it is call-bound, not bandwidth-bound
+
+The delta-rule recurrence stores its state transposed, so row `j` is contiguous,
+and per token the generic code walks the whole `S_v x S_v` matrix four times:
+scale by `exp(g)`, project onto `k`, rank-1 update, project onto `q`. Every step
+touches only row `j`, so I fused them into one loop over `j` so that each 512-byte
+row is used four times while still in L1 - 384 KB of traffic per token-head down
+to 128 KB, with the same `ggml_vec_*` calls in the same order, bit-exact by
+construction.
+
+| | generic | row-fused |
+|---|---|---|
+| `GATED_DELTA_NET` 4k | 35.86 s | **36.97 s** |
+
+Slower. So the traffic was never the problem. Counting instead of guessing: per
+token-head the fused loop still makes 128 rows x 4 calls of a 128-element helper,
+i.e. 512 short vector routine calls, each with a prologue and - for the two dots -
+a `vfredusum`. Per call that is 32 heads x 4096 tokens x 512 = 67M calls, and at
+the measured 410 ms per call with 8 threads that is ~1 600 cycles per call. The
+arithmetic is 4 x 128 x 128 = 65 536 MAC per token-head, so `GDN` runs at
+**7.5 GMAC/s** - 50x below the Q4_0 GEMM rate, and it is the call overhead, not
+the multiply.
+
+What would actually help is one RVV routine per row that does scale, dot, update,
+and dot in a single pass over `i`. That is tractable because the RVV
+`ggml_vec_dot_f32` is a single `vsum` accumulation plus `vfredusum` (vec.cpp:88),
+so its order can be reproduced exactly. It is a kernel to write, not a loop to
+reorder.
+
+### 29.4 What the target actually costs
+
+MAC counts derived from the shapes above, not from a parameter count:
+
+| op | MAC | time | rate |
+|---|---|---|---|
+| `MUL_MAT_ID` | 4.92 TMAC | 39.5 s | 125 GMAC/s |
+| `MUL_MAT` | 5.24 TMAC | 24.0 s | 218 GMAC/s |
+| `FLASH_ATTN_EXT` | 1.42 TMAC | 31.4 s | 45 GMAC/s |
+| `GATED_DELTA_NET` | 0.27 TMAC | 35.9 s | 7.5 GMAC/s |
+| everything else | - | 70 s | - |
+| **total** | **11.85 TMAC** | **201 s** | **59 GMAC/s** |
+
+At 8 511 tokens that is ~21 TMAC. 200 tok/s means finishing in 42.6 s, so the
+whole prefill would have to average **495 GMAC/s**, with no non-GEMM time at all.
+
+The best rate this build reaches anywhere is 365 GMAC/s (Q4_0 `MUL_MAT`,
+`w=2048x8192`). The IME2 figure in §3 is 747 GMAC/s peak. IME1 on the X100
+cluster is a second engine, and the `use_ime1` / `use_ime2` exclusivity in
+`ime_env.cpp:259` is a software choice of one preferred cluster, not a hardware
+constraint - but two clusters at the measured 365 GMAC/s is 730 GMAC/s, and
+495 GMAC/s of that would have to be sustained with a zero-cost attention, GDN,
+mask and expert-read tail. Attention cannot sit on that engine at `N = 64` tiles,
+and the chunked GDN reformulation that would let it is a reassociation, which the
+md5 invariant forbids.
+
+So the honest statement is: **10k prefill above 200 tok/s is not reachable on this
+hardware while the greedy output must stay bit-identical.** The remaining
+headroom in the current structure is real but bounded - the three linear-attention
+ops plus `CONCAT` are 107 s of the 201 s and are memory-shaped work that should
+cost ~15 s, which is the largest single block left that does not touch the
+arithmetic. That is the work worth doing; it takes the run to roughly 40 tok/s at
+10k, not 200.
