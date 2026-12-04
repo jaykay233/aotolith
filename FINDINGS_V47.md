@@ -2112,9 +2112,70 @@ The 10k op profile after the change: `MUL_MAT_ID` 68.1 s (19.7%),
 `FLASH_ATTN_EXT` 78.8 s (22.8%), `GATED_DELTA_NET` 62.8 s, `MUL_MAT` 41.5 s,
 `SSM_CONV` 31.0 s, `MAP_CUSTOM1` 16.2 s.
 
+The same section split after the change (`Q_TILE = 256`, 760 240 tiles) shows where the
+time went instead:
+
+| section | 64 | 256 |
+|---|---|---|
+| `qk_gemm` | 261.7 s | **274.9 s** |
+| `pv_gemm` | 137.8 s | 137.8 s |
+| `k_repack` | 297.2 s | **80.9 s** |
+| `softmax` | 67.1 s | 88.0 s |
+| `mask` | 49.8 s | 77.1 s |
+| `v_repack` | 58.2 s | 15.9 s |
+| total | 871.9 s | 674.7 s |
+
+The transposes fell as predicted (K 3.7x, V 3.7x, matching the 133 -> 34 q-tile
+count) and the per-tile cost is unchanged at ~106K cycles, so that gain is
+all from doing it fewer times. Tiles fell 2 936 240 -> 760 240, a factor of 3.86.
+
+Two sections grew: `qk_gemm` because the taller tile evaluates masked work, and
+`mask` 49.8 -> 77.1 s. Absent from this run is `qk_gemm`'s own overhead, which is
+not in `simd_gemm`: the loop does `memset(KQ, ...)` over the full Q_TILE x KV_TILE
+tile and then `ggml_vec_scale_f32` over the same tile, both per kv tile per q tile.
+At 256 that memset alone is 64 KB per visit, more than the entire K tile it
+accompanies.
+
 Attention is still the largest op, and 78.8 s against 297 GMAC is 3.77 GMAC/s, so
 there is more in it. What is left of the repack is now 25% of its former self rather
 than gone: the remaining 34 q tiles still each transpose every K tile they reach.
 Removing the rest needs the loop nest inverted so K is transposed once per kv tile
 and reused across all q tiles, which means holding online-softmax state for every q
 tile at once - a restructure, not a constant.
+
+### 28.6 Dropping the per-tile clear, and two GEMMs that should cost the same
+
+`qk_gemm` being 40.8% of attention is not all GEMM. The loop zeroes the 64 KB `KQ`
+tile and then scales it 64 KB at a time, so a tile that the GEMM writes once is
+touched five times. The zeroing exists only because the microkernel seeds its
+accumulators with `vle32(C)` - it accumulates into C rather than overwriting.
+
+`simd_gemm_nc` seeds them with `vfmv(0.0f)` instead, which is the same bit pattern
+for every accumulator as loading a cleared tile, so the clear drops out with no
+change to the result. The scale pass stays: folding it into `Q_q` or into the K
+repack would rewrite `(a*b)*s` as `(a*s)*b`, which rounds differently.
+
+| 10k | before | after |
+|---|---|---|
+| prefill | 346.77 s / 24.54 tok/s | **346.08 s / 24.59 tok/s** |
+| `FLASH_ATTN_EXT` | 78.78 s | 76.13 s |
+| 4k `FLASH_ATTN_EXT` | 29.98 s | 29.51 s |
+
+Small, but it is two of the five passes over that tile gone, and both md5 checks
+hold.
+
+### 28.7 A concrete lead: the two GEMMs differ by 2x with identical shapes
+
+From the same `Q_TILE = 256` section run, per tile:
+
+| | cycles/tile | MAC/tile | MAC/cycle |
+|---|---|---|---|
+| `qk_gemm` | 361 640 | 4.19M | **11.6** |
+| `pv_gemm` | 181 292 | 4.19M | **23.1** |
+
+Same macro shape, `256 x 64 x 256` both, same kernel, and QK takes twice the cycles.
+Both read about 512 KB of A per tile (QK re-reads `Q_q` twice at `N = 64`, PV
+re-reads `KQ` eight times at `N = 256`), so the obvious traffic explanation points the
+wrong way. This is the same kind of unexplained 2-3x that §24 found in GDN and §28.2
+found in the K repack, and like those it is not something a constant fixes. It is the
+next thing to measure rather than guess at.
