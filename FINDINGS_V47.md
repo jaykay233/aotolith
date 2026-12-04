@@ -2689,7 +2689,33 @@ The 2% attention gain from 512 against a 19% loss at 1024 is the useful signal
 instead: whatever the sections cost, they are not dominated by a term that keeps
 shrinking as `Q_TILE` grows.
 
-## 33. The K transpose is 3.6% of attention, which closes off loop inversion
+## 33. RETRACTED - the numbers below were measured against dead code
+
+**This section's measurements are void.** Every ablation in it patched
+`spacemit_kernels::rvv::forward_flash_attn_ext_tiled` in
+`spacemit/rvv_kernels.cpp`. That function is never called. `GGML_OP_FLASH_ATTN_EXT`
+dispatches to `ggml_compute_forward_flash_attn_ext_tiled`, a `static` function at
+`ggml/src/ggml-cpu/ops.cpp:8557` with a different loop structure. The instrumented
+translation unit was linked in and made the recorded deltas look plausible, but the
+running binary was unmodified, so the 3.69 / 3.28 / 2.87 s figures are run-to-run
+noise. The replacement measurement is §34.
+
+What survives from this section, and what does not:
+
+- Survives: the direction is still closed off, but for a measured reason now, not this
+  one (§34).
+- Survives: the environment note about the SSH drops and `ServerAliveInterval=30`.
+- Does not survive: every timing figure, and the inference drawn from them.
+- Does not survive as a reason to reject loop inversion: the argument now rests on
+  §34, which puts the K pack at a different share.
+
+The lesson worth keeping: before attributing a delta to a patch, confirm the patched
+function is reachable. A `static` function with two copies in the tree and no
+`[[maybe_unused]]` looks identical in either case, and the build succeeds either way.
+
+<details><summary>Original section text, kept for the record</summary>
+
+### 33.1 Original text
 
 §28.1 put `k_repack` at 34.1% of attention at `Q_TILE = 64`, and the planned
 follow-up was to invert the loop nest so a K tile is transposed once per KV tile
@@ -2734,3 +2760,5 @@ Environment note for anyone reproducing this: the SSH connection to the board dr
 mid-batch twice (exit 255) during these runs, taking a whole 370 s prefill with it.
 `ServerAliveInterval=30` and re-running only the missing configurations is cheaper
 than restarting the batch.
+
+</details>
