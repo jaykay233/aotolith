@@ -1979,9 +1979,18 @@ the I/O share halves by doing the work in one pass. Its 18.4 s is that 16 s floo
 plus the 2-row first ubatch.
 
 `FLASH_ATTN_EXT` rises to the top because attention is the only op here that grows
-with context: 20 calls of 5.97 s each. At 8511 tokens the causal QK plus PV work is
-about 742 GMAC, which puts it at 6.2 GMAC/s against the ~43 GMAC/s measured for f32
-vector work in §22 - the single largest remaining gap in the profile.
+with context: 20 calls of 5.97 s each, one per attention layer (20 of the 40 layers
+are attention, the rest are `GATED_DELTA_NET`).
+
+The arithmetic, from the GGUF metadata rather than an estimate: 16 query heads, 2 KV
+heads, `key_length = value_length = 256`. Causal QK is
+16 x (8511^2 / 2) x 256 = 148.3 GMAC, and PV the same shape, so 297 GMAC in total.
+119.4 s puts that at **2.49 GMAC/s**, against the ~43 GMAC/s measured for f32 vector
+work in §22 - a 17x gap and the largest in the profile.
+
+I first wrote this paragraph as "742 GMAC, 6.2 GMAC/s", which was an arithmetic slip:
+742 GMAC would need about 40 query heads. §22's 297 GMAC / 2.17 GMAC/s was right and
+this is the same computation with the new wall time.
 
 ### 27.6 The budget, restated with the measured device
 
@@ -1995,3 +2004,117 @@ Expert I/O alone is 38% of the entire 200 tok/s budget. Even with compute free, 
 thread's worth of expert streaming at the measured ceiling would be 16 s of a 42.5 s
 target, and compute would have to run at 14x its current rate to fit. That is the
 honest shape of the remaining gap: not a tuning problem in this loader.
+
+## 28. Flash attention transposes each K tile 133 times, and the fix is a taller Q tile
+
+§27.5.1 put `FLASH_ATTN_EXT` at the top of the 10k profile at 29.8%, and §22 had
+already split it at 4k. This is the same split at the target context, what it
+exposed, and the one change that came out of it.
+
+### 28.1 The section split at 10k
+
+`GGML_FA_SECTIONS=1`, 8511 tokens, `Q_TILE = KV_TILE = 64`, 2 936 240 tiles, summed
+over 8 threads:
+
+| section | thread-s | share | cycles/tile |
+|---|---|---|---|
+| `k_repack` | 297.2 | **34.1%** | 101 222 |
+| `qk_gemm` | 261.7 | 30.0% | 89 134 |
+| `pv_gemm` | 137.8 | 15.8% | 46 921 |
+| `softmax` | 67.1 | 7.7% | 22 865 |
+| `v_repack` | 58.2 | 6.7% | 19 829 |
+| `mask` | 49.8 | 5.7% | 16 974 |
+| total | 871.9 | | |
+
+Same shape as the 4k split in §22 (K repack 25.7% then, 34.1% now), so the earlier
+conclusion still holds - the GEMMs are not the problem, and the repack is the
+largest single section.
+
+### 28.2 Why it is 133x redundant
+
+`simd_gemm`'s microkernel is `C[RM x vl] += A[RM x K] * B[K x N]` and it walks B as
+`B + kk * N` (`simd-gemm.h`), so B must be K-major. For QK that means the K tile has
+to be turned into `K_f32[dk * KV_TILE + tk]`, and that transpose is where
+`k_repack` goes.
+
+The loop nest is q tile outer, kv tile inner. So for a given kv tile the same K data
+is transposed once for every q tile that reaches it - 8511 / 64 = 133 of them. The
+tile count says exactly that: 133 x 134 / 2 = 8911 kv-tile visits per (layer, head)
+x 320 pairs = 2.85M, against 2 936 240 measured.
+
+The primitive cost is also wrong by an order of magnitude: 101 222 cycles for 16 384
+float moves is 6.2 cycles per float, where a contiguous copy should be well under
+one. That is the same shape as the §24 GDN gap and I am not treating a standalone
+microbenchmark as proof it can be fixed - the redundancy is the provable part.
+
+### 28.3 A taller Q tile amortises it
+
+If one transposed K tile serves four times as many query rows, the repack runs a
+quarter as often. `GGML_FA_TILE_Q` is the knob; `work_size()` and the kernel's
+`tile_rows = MIN(Q_TILE_SZ, ...)` already handle any height.
+
+The cost is causal granularity: a taller q tile reaches further into the KV range and
+evaluates tiles that are entirely masked. At 8511 tokens that is +2.3% MAC at 128 and
++6.8% at 256 on the two GEMMs, against -50% and -75% of the repack.
+
+4k, `ub 4096`:
+
+| `Q_TILE` | prefill | tok/s | `FLASH_ATTN_EXT` |
+|---|---|---|---|
+| 64 | 205.6 s | 23.78 | 35.74 s |
+| 128 | 203.9 s | 23.97 | 32.26 s |
+| **256** | **197.9 s** | **24.70** | **29.98 s** |
+| 512 | 201.9 s | 24.22 | 32.76 s |
+
+10k, one ubatch:
+
+| `Q_TILE` | prefill | tok/s | `FLASH_ATTN_EXT` |
+|---|---|---|---|
+| 64 | 396.1 s | 21.49 | 119.41 s |
+| **256** | **346.8 s** | **24.54** | **78.78 s** |
+| 512 | 346.7 s | 24.55 | 78.20 s |
+
+256 is the choice. 512 is level with it at 10k (2.1 s apart, inside the 3-5% drift)
+and 4 s worse at 4k, where the taller tile's scratch stops fitting L1. The 10k gain is
+larger than the 4k one because a longer sequence has more q tiles to amortise over:
+the repack drops 75% while the extra masked work stays a single-digit percentage.
+
+### 28.4 The dispatch threshold had to be decoupled
+
+`use_tiled` was gated on `neq1 >= Q_TILE_SZ`, so raising the tile to 256 would have
+pushed every batch of 64-255 rows onto the generic non-tiled path. Neither the 4k nor
+the 10k measurement would have shown it: those chunks are 4096 and 8511 rows. The
+threshold is now `GGML_FA_TILE_Q_MIN = 64`, separate from the tile height, and the
+kernel clamps to the real row count as before.
+
+Checked on the path this would have broken, `-ub 128`, and on the masked path the
+tile size actually touches - a 435-word prompt with a real causal mask, which is the
+same check that caught the m4 precision failure in §25.3:
+
+| check | md5 |
+|---|---|
+| standard prompt, `538a01ea...` reference | `538a01ea67932df3700293ec90255be0` |
+| 435-word prompt, `-ub 1024`, reference `9df75ffe...` | `9df75ffe92613a3f028587a53f6e69da` |
+| 435-word prompt, `-ub 128` | `9df75ffe92613a3f028587a53f6e69da` |
+
+All three unchanged. Tile height only decides how many query rows share one pass over
+K; each row still softmaxes over the same KV tiles in the same order.
+
+### 28.5 Where this leaves the target
+
+| | before §28 | after |
+|---|---|---|
+| 4k prefill | 205.6 s / 23.78 tok/s | 197.9 s / 24.70 tok/s |
+| 10k prefill | 396.1 s / 21.49 tok/s | **346.8 s / 24.54 tok/s** |
+| `FLASH_ATTN_EXT` at 10k | 119.4 s (29.8%) | 78.8 s (22.8%) |
+
+The 10k op profile after the change: `MUL_MAT_ID` 68.1 s (19.7%),
+`FLASH_ATTN_EXT` 78.8 s (22.8%), `GATED_DELTA_NET` 62.8 s, `MUL_MAT` 41.5 s,
+`SSM_CONV` 31.0 s, `MAP_CUSTOM1` 16.2 s.
+
+Attention is still the largest op, and 78.8 s against 297 GMAC is 3.77 GMAC/s, so
+there is more in it. What is left of the repack is now 25% of its former self rather
+than gone: the remaining 34 q tiles still each transpose every K tile they reach.
+Removing the rest needs the loop nest inverted so K is transposed once per kv tile
+and reused across all q tiles, which means holding online-softmax state for every q
+tile at once - a restructure, not a constant.
