@@ -2869,7 +2869,12 @@ the microkernel's register blocking rather than the loop that fills its input.
 
 This is adopted: -9.89 s of prefill for no numerical change.
 
-### 35.2 The QK GEMM runs at 98% of DRAM bandwidth, and that is the whole story
+### 35.2 SUPERSEDED BY §36 - the QK GEMM looked DRAM bound at 8.83 GB/s
+
+*The arithmetic below is correct and the conclusion drawn from it is not. §36 halves
+B's bytes and the GEMM gets 20% slower, which means the 8.83 GB/s figure was an
+upper bound on traffic that turns out to be cache-served. Read the numbers here and
+then §36 for what they mean.*
 
 §34 point 2 asserted the GEMMs were B-operand bound. With §35's corrected pack cost
 the arithmetic can be closed.
