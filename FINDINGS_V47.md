@@ -2762,3 +2762,109 @@ mid-batch twice (exit 255) during these runs, taking a whole 370 s prefill with 
 than restarting the batch.
 
 </details>
+
+## 34. Attention component attribution, in the kernel that actually runs
+
+§33 is retracted because it instrumented a dead function. This is the same
+measurement done in the live one, `ggml_compute_forward_flash_attn_ext_tiled` at
+`ggml/src/ggml-cpu/ops.cpp`, whose loop structure is different: the K pack is a
+scalar double loop, QK is `simd_gemm_nc`, PV is `simd_gemm`, and there is a
+`ggml_vec_scale_f32` pass over the whole `Q_TILE x KV_TILE` score tile between them.
+
+Each component is doubled rather than removed. Doubling keeps the skip decision
+intact, and that was the trap in the first attempt: `skip[tq]` comes from
+`tile_max == -INFINITY` *after* the mask is applied, so zeroing `KQ` or skipping
+softmax makes fully-masked causal tiles run softmax and PV, which made attention
+appear to get slower when a stage was removed (75.60 -> 93.22 s for `GGML_FA_NO_QK`).
+Every doubled block here is a pure function of its inputs - the K pack rewrites the
+same values, `simd_gemm_nc` seeds its accumulators at zero, and `simd_gemm`
+accumulates - so control flow is untouched and the delta is one pass.
+
+10k prefill, `Q_TILE = 512`, five adjacent runs, one machine state.
+`scripts/fa_ops_ablate.py`.
+
+| component | doubling cost | share of `FLASH_ATTN_EXT` | share of prefill |
+|---|---|---|---|
+| K pack (scalar transpose) | **27.29 s** | **35.1%** | 7.4% |
+| QK GEMM (`simd_gemm_nc`) | **26.88 s** | **34.6%** | 7.3% |
+| PV GEMM (`simd_gemm`) | 14.87 s | 19.1% | 4.0% |
+| per-tile `scale` pass | 1.24 s | 1.6% | 0.3% |
+| residual (V pack, softmax, mask, stores) | 7.43 s | 9.6% | 2.0% |
+| total | 77.71 s | | 21.0% |
+
+Baseline in that batch: 370.39 s / 8511 tokens = 22.98 tok/s.
+
+Two things fall out of this that contradict earlier sections:
+
+1. **The K pack is the single largest component of attention**, at 35%. §28.1 said
+   the same thing at `Q_TILE = 64` and it is still true at 512 - the transposes
+   scale with the number of q tiles but the tile itself got 8x bigger, so the
+   absolute cost barely moved. The planned fix (§33's loop inversion) targeted
+   exactly this and is now justified by measurement rather than by that table, but
+   inversion also requires holding online-softmax state for every q tile
+   (272 tiles x 512 x 256 floats = 136 MB), so it is out on memory grounds, not on
+   share grounds. The cheaper fix is to make the transpose itself not scalar; that
+   is §35.
+
+2. **The two GEMMs are 53.7% of attention and are limited by something other than
+   arithmetic.** Doubling the QK GEMM costs 26.88 s, but the GEMM itself moves
+   `(Q_TILE/7) x KV_TILE x DK x 4` bytes of the B operand per call - 74 row blocks
+   re-read `K_f32` (64 KB) for 4.7 MB per tile, 230 GB over the run. That is the
+   same figure as the measured cost at the board's 9 GB/s, so the GEMM is B-operand
+   bandwidth bound, not FLOP bound. §28.7's 11.6 vs 23.1 MAC/cycle split between QK
+   and PV is consistent: PV's B operand is `V32` at `KV_TILE x DV`, re-read
+   `Q_TILE/7 = 74` times as well but half the bytes.
+
+### 34.1 Measurement hygiene: a stale server cost 1.55x
+
+The first attempt at this batch produced a baseline of 564.52 s with attention at
+121.42 s, 1.55x the 370 s measured minutes earlier with the same binary. The cause
+was a `llama-omni-server` left running from an earlier decode session, holding
+`--moe-slot-bank 640` and 8.7 GB of the board's 16 GB, which left 158 MB free and
+squeezed the page cache the model's `mmap` depends on. Killing it and re-running the
+same binary gave 370.39 s.
+
+Combined with §32's drift, the rule for this board is: check `pgrep -af llama` and
+`free -m` before any timed run, and treat any figure taken while another model
+process is resident as void. Both mistakes here looked like a real 1.5x regression
+in the code being tested.
+
+## 35. Vectorising the K pack: 1.23x, not the 3.2x the pattern suggested
+
+§34 put the K pack at 27.29 s, 35.1% of attention, and the pack is the scalar
+double loop from the same section: `DK * kv_tile` = 16 384 individual f16 loads,
+each widened and stored 256 B away from the last. §30.6 had already fixed a
+strided gather of exactly this shape in `SSM_CONV` for 3.2x, so the expectation was
+the same order of win.
+
+`scripts/fa_kpack_rvv.py` replaces it with the blocked form. A 32-wide slice of `dk`
+is gathered from every token into an 8 KB L1 scratch with contiguous vector loads
+and contiguous vector stores, then written out per `dk` with a strided load *from
+the scratch* and a contiguous store to `K_f32`. Instruction count drops from 16 384
+scalar stores to roughly 1 500 vector operations. Same values at the same addresses,
+so it is bit-exact by construction; all three hashes were re-checked.
+
+| 10k, same machine state | prefill | tok/s | `FLASH_ATTN_EXT` |
+|---|---|---|---|
+| scalar pack | 370.39 s | 22.98 | 77.71 s |
+| blocked vector pack | **360.50 s** | **23.61** | **72.57 s** |
+| delta | -9.89 s (-2.7%) | +2.7% | -5.14 s (-6.6%) |
+
+### 35.1 Why it is 1.23x and not 3.2x
+
+Attention fell 5.14 s, so the pack went from 27.29 s to about 22.2 s - a 1.23x
+improvement on a 10x drop in instructions. That rules out instruction issue as the
+limit and says the pack is bound by something the vectorisation does not change.
+
+What it does not change is the write target. Each tile writes 64 KB of `K_f32` and
+the QK GEMM then re-reads it 74 times (§34); the pack pays for acquiring those cache
+lines and for whatever the GEMM evicted, and neither cost depends on how many
+instructions produce the 64 KB. `SSM_CONV`'s 3.2x came from a gather with no
+comparable read-back, so the two cases are not the same shape after all - reading
+that pattern as evidence for this one was the error.
+
+The remaining 22 s is therefore a re-read problem, not a transposition problem, and
+the fix for it is the GEMM's B-operand blocking (§34 point 2), which means changing
+the microkernel's register blocking rather than the loop that fills its input.
+
+This is adopted: -9.89 s of prefill for no numerical change.
