@@ -1708,12 +1708,14 @@ First difference at byte 3008 of 3167 - inside the last token. Under the
 precision invariant m4 is therefore rejected, and the fast number above is not
 available as configured.
 
-The route that would keep it: the m4 A layout already reserves 8 B per K32
-subblock for **four** fp16 row scales, and the kernel already builds a per-row
-scale product chain. Loading four A scales instead of one, and writing each row's
-own subblock maximum and its own `a_sum`/`scale_avg` trailer, removes the shared
-maximum. That is an assembly change in `gemm_kernel_i8i4_hp_m4` plus a rewrite of
-the 4-row quantizer, and it is the open item.
+The route that would keep it is a different kernel, not a wider load. The A
+layout does reserve 8 B per K32 subblock for four fp16 row scales, but the
+assembly does not use them per row: `vpack.vv v0, v17, v16, 3` interleaves
+`Bscale*Ascale` and `Bscale*Ascale*16` into a single packed operand that
+`vmadot` applies to all four rows, and the accumulate step reads only row 0's
+`scale_avg` (`flh fa1, 64(t2)`) while each row contributes its own `a_sum`. Per-row
+scales mean four packed scale operands and four scale-product chains, which is a
+rewrite of the inner loop rather than an extra load, and it is the open item.
 
 ### 25.4 Two split strategies that lost
 
