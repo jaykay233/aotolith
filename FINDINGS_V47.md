@@ -2631,3 +2631,60 @@ from cache, which is consistent with the re-read being absorbed by L2 rather tha
 DRAM. The name is not interchangeable: `/dev/tcm_sync_mem` is the sync/shared
 region the barrier pool wants (512 KB, and failing it falls back to heap without
 affecting the GEMM), while the weight staging wants the driver's own TCM geometry.
+
+## 32. `Q_TILE` 512, and a calibration warning that invalidates cross-session numbers
+
+§28.3 raised `Q_TILE` from 64 to 256 to amortise the K repack. The next question was
+whether it should go further, since the transpose count falls as `8511 / Q_TILE` and
+traffic for K and V falls the same way. It was swept at 10k, one build each, run back
+to back.
+
+| `Q_TILE` | prefill | `FLASH_ATTN_EXT` | md5 |
+|---|---|---|---|
+| 256 | 368.8 s / 23.08 tok/s | 78.09 s | all three ok |
+| **512** | **362.2 s / 23.50 tok/s** | **76.17 s** | **all three ok** |
+| 1024 | 373.4 s / 22.80 tok/s | 90.35 s | all three ok |
+
+512 is adopted: 6.6 s off prefill and 1.9 s off attention against 256 measured
+adjacently, bit-exact on all three anchors. 1024 gives the time back and 12 s more -
+the `KQ` tile is `Q_TILE * KV_TILE` floats, so it grows to 256 KiB per thread and the
+per-thread scratch to 1.63 MiB (13 MiB across 8 threads), and past 512 the tile stops
+being reused from L2 before the next KV tile overwrites it.
+
+Scratch per thread at 512 is 212 992 floats (832 KiB), 6.5 MiB across the pool,
+against 416 KiB / 3.3 MiB at 256.
+
+### 32.1 The warning: 325 s and 368 s are the same build
+
+Every 10k figure recorded before this section was taken at 325-326 s. The first
+`Q_TILE = 256` runs in this session also read 325-326 s, then five consecutive runs of
+*unmodified* code read 362-373 s. The board drifted by 43 s, 13%, partway through the
+session, and nothing in the build changed.
+
+Two consequences, both of which cost time here:
+
+- Three `clock_gettime`/`rdcycle` instrumentation attempts looked like they were
+  adding 45 s of overhead. They were not. The control - `Q_TILE = 256` with
+  `rvv_kernels.cpp` restored from git and no instrumentation at all - measured
+  368.8 s, against 368.9 s for the instrumented build. Instrumentation cost was
+  inside the noise; the drift was doing the damage.
+- **Only adjacent A/B comparisons are valid from here on.** The three rows of the
+  table above were taken in sequence on one machine state and are comparable to each
+  other. Any comparison against a 325 s figure from an earlier session is not.
+
+For the same reason §30.8's "26.16 tok/s at 10k" should be read as "26.16 tok/s on
+the fast machine state", with 23.50 tok/s at the same `Q_TILE = 512` on the state seen
+in this session.
+
+### 32.2 What did not work, recorded so it is not retried
+
+The section timers never printed. `GGML_FA_SECTIONS=1` was wired to a static
+destructor in `spacemit_kernels::rvv` and later to `std::atexit` registered from that
+namespace, and neither produced output in a dynamically linked `llama-completion`,
+which also means the `k_repack` share at `Q_TILE = 256` and 512 is unmeasured. The
+only thing the attempt established is that `rdcycle` and `clock_gettime` are both
+affordable at this call frequency.
+
+The 2% attention gain from 512 against a 19% loss at 1024 is the useful signal
+instead: whatever the sections cost, they are not dominated by a term that keeps
+shrinking as `Q_TILE` grows.
