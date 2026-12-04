@@ -2914,3 +2914,68 @@ B footprint drops to 256 KB, which is small enough to change the outcome rather 
 just improve it. The widening multiply costs roughly 2x per operation, but there is
 5x of unused FMA throughput to spend. That is the next change, and unlike the last
 three it is aimed at a measured bandwidth number rather than at a hypothesis.
+
+## 36. Halving the QK GEMM's B bytes makes it 20% slower, which refutes 35.2
+
+§35.2 argued that the QK GEMM was DRAM bandwidth bound: 237 GB of B re-reads in
+26.88 s is 8.83 GB/s, against a measured 9.0 GB/s 8-core ceiling. If that were the
+binding constraint, keeping B in F16 would halve the bytes and roughly halve the
+time. It does not.
+
+`scripts/fa_qk_f16b.py` packs the K tile as F16 (32 KB instead of 64 KB) and widens
+each B vector inside the microkernel with `vfwcvt` before a non-widening `vfmacc`.
+Same 7-row blocking, same ascending `kk` order, same values accumulated after
+widening, so all three hashes hold - checked, they do.
+
+10k, `Q_TILE = 512`:
+
+| B operand | prefill | `FLASH_ATTN_EXT` |
+|---|---|---|
+| `float` (64 KB tile) | 360.50 s | 72.57 s |
+| `_Float16` (32 KB tile) | 377.06 s | **87.35 s** |
+| `float` again, after reverting | 372.75 s | 72.88 s |
+
+`FLASH_ATTN_EXT` is the metric to read here: the two `float` runs land within 0.4%
+of each other (72.57, 72.88) and the F16 run is 20% above both, so the direction is
+not drift. Prefill moves the same way but noisier (3.4% between the two `float`
+runs), which is §32's board drift.
+
+Halving the bytes made the GEMM 20% slower, so bytes are not what bounds it.
+
+### 36.1 What the 8.83 GB/s figure actually was
+
+The number in §35.2 is an upper bound on the *effective* B rate under the assumption
+that every one of the 74 re-reads missed to DRAM. Its agreement with the 9.0 GB/s
+ceiling was read as confirmation, and that was the mistake: if the re-reads mostly
+hit cache, the real DRAM traffic is far below 237 GB and the match with the ceiling
+is a coincidence between two unrelated quantities. This experiment is what
+distinguishes the two readings, and it says the traffic is served from cache.
+
+With cache serving B, the per-iteration cost is the microkernel's issue and
+dependency chain: one B load, then seven `vfmacc` that each depend on both the load
+and a scalar `A[i*K + kk]` load. Adding one `vfwcvt` to that chain per iteration
+costs more than the halved load saves, which is exactly the 20% observed.
+
+So the QK GEMM is bound by loop-carried issue in the microkernel, and the ways to
+move it are: more rows per block (blocked by the 32-register file at LMUL=4 -
+`RM = 7` is already the maximum), fewer dependent scalar loads, or a wider N. None
+of those is the change §35.2 proposed, and the bandwidth framing should not be used
+to motivate further work here.
+
+Reverted. The F16 pack and GEMM stay in `scripts/fa_qk_f16b.py` as a recorded
+falsification rather than as code.
+
+### 36.2 The pattern in sections 33-36
+
+Four attempts in a row were aimed by a model that was internally consistent and
+wrong: a dead function (§33), a stale process inflating the baseline (§34.1), a
+per-tile cycle ratio that does not extrapolate to wall time (§33), and an assumed
+bottleneck confirmed by a coincidence with an unrelated ceiling (§35.2). What
+actually worked - and is kept - is the one change that was justified by a doubled
+component measured in the live kernel (§35), and even there the predicted 3.2x was
+1.23x because the analogy to `SSM_CONV` was not checked against the read-back.
+
+The rule that comes out of it: an ablation that doubles a component in the
+dispatched code, on a clean machine, adjacent to its baseline, is the only thing
+that has produced a correct number here. Everything derived from shares, ratios, or
+bandwidth ceilings has been wrong at least once.
