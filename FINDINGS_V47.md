@@ -3800,3 +3800,185 @@ So 200 tok/s at 10k is not reachable by tuning: it needs the eight columns of th
 as well, and it needs attention to stop spending 96% of its time on things that are not
 multiply-accumulate. Both are real pieces of work, and the next one started should be
 attention, because it is the furthest from its own roofline and has the most to give.
+
+## 48. The decode cache is 4.4 GB, and it makes 10k prefill unrunnable
+
+`LLAMA_MOE_DECODE_WINDOW=64` looks like a cache setting. It is an allocation, and at 10k
+context it does not fit.
+
+### 48.1 Measured
+
+Memory projection at model load, same command each time (`-c 10240 -b 10240 -ub 10240`,
+12k would be 16101):
+
+| environment | projected host memory | outcome |
+| --- | --- | --- |
+| `DECODE_WINDOW` unset | 11633 MiB | runs |
+| `DECODE_WINDOW=64`, `LOOKAHEAD_PREFETCH=1` | 16061 MiB | killed by the OOM path |
+
+15997 MiB is the whole box. The window is 4.4 GB: 64 slots x 40 layers x 1.69 MB of
+expert weights. Both numbers are reproducible to the MiB.
+
+The failure does not look like an allocation failure. The process prints
+`failed to fit params to free device memory ... abort` as a warning, then starts prefill,
+runs two of forty MoE layers, and dies with `Illegal instruction` - which is how this box
+reports a fault taken under memory pressure, not a bad instruction. That cost three runs
+before the projection line was read carefully, so: **if a prefill run on this machine stops
+in the first layers with `Illegal instruction`, check the projection first, not the code.**
+
+### 48.2 It also invalidates the recorded 10k recipe
+
+The locked recipe in §17.2 includes `LLAMA_MOE_DECODE_WINDOW=64`, and the 10k prefill
+numbers in this file were taken with it set. They ran, so at that point the box had memory
+to spare, but the current build and the current memory state cannot reproduce them: at
+11633 MiB the run completes, at 16061 it does not. Any 10k benchmark here has to state
+which of the two it used.
+
+The window is a decode optimisation and does nothing for prefill, so dropping it for
+prefill measurements is correct on the merits and is what the numbers below do.
+
+### 48.3 The current tree, verified
+
+The tree is byte-identical to `patches/v47-35b-a3b-llama-omni.diff` (14 files, 675
+insertions, 56 deletions) and 10k prefill measures
+
+    316438.80 ms / 8511 tokens = 26.90 tok/s
+
+against the 316.52 s recorded before this turn began. The baseline is intact, so the
+instrumentation experiments that produced the two dead ends below did no damage.
+
+## 49. Attention, measured per section: the GEMMs run at their isolated rate and fill every thread
+
+§47 ranked attention first on inefficiency with 297 GMAC and 4.1 GMAC/s. The rate survives;
+the reasoning behind it does not, and two of the intermediate conclusions recorded along the
+way are wrong. This section replaces them with a section-by-section measurement on the code
+that actually runs.
+
+Three measurement problems had to be cleared first. All three cost runs.
+
+### 49.1 `rdcycle` traps on this kernel
+
+`scripts/fa_sections.py` used `rdcycle`, and the FA_SECTIONS numbers it left in this file
+cannot be reproduced now: `rdcycle` raises `SIGILL` in user space. Verified outside the
+build with a two-line program:
+
+```c
+__asm__ volatile("rdcycle %0" : "=r"(a));
+```
+
+```
+Illegal instruction (core dumped)
+```
+
+so `mcounteren`/`scounteren` do not enable CY for user mode. Being `asm volatile`, the
+compiler cannot drop it, so a build carrying one dies the first time the containing code
+runs - which is what happened: enabling the timers turned a working run into `Illegal
+instruction` with no other diagnostic.
+
+`clock_gettime(CLOCK_MONOTONIC)` replaces it: vDSO-backed, 45 ns a call, measured over 200k
+iterations. A 10k prefill makes about 820k calls for seven sections, ~37 ms against a 318 s
+run, so it does not perturb what it measures. §28.1's note that a `clock_gettime` path cost
+30 µs a call does not hold on this kernel.
+
+### 49.2 The instrumentation has to be on the path that runs
+
+`scripts/fa_sections.py` instruments the scalar `flash_attn` path. The current dispatch
+takes `ggml_compute_forward_flash_attn_ext_tiled` whenever `neq1 >= GGML_FA_TILE_Q_MIN`, so
+that path is not reached at all and its "k_repack 34.1%" share describes dead code.
+`scripts/fa_tiled_sections.py` instruments the tiled function instead.
+
+### 49.3 One die that looked like a code fault
+
+Every 10k attempt died two MoE layers into prefill with `Illegal instruction` after printing
+`failed to fit params ... abort` as a *warning*. The cause was memory, not code:
+`LLAMA_MOE_DECODE_WINDOW=64` allocates 64 slots x 40 layers x 1.69 MB = 4.4 GB, moving the
+host-memory projection from 11633 MiB to 16061 MiB against 15997 MiB physical.
+
+    DECODE_WINDOW unset                      11633 MiB   runs
+    DECODE_WINDOW=64 + LOOKAHEAD_PREFETCH=1  16061 MiB   killed
+
+Reproducible to the MiB. Prefill does not use the decode cache, so the numbers below drop
+it; §48 has the details.
+
+### 49.4 The sections at 10k
+
+8511 tokens, `-t 8 -b 10240 -ub 10240`, `GGML_FA_TILED_SECTIONS=1`, prompt eval 318.14 s.
+Seconds are wall-clock summed across threads, and the kernel reports its own tile count:
+
+    kv_tiles = 409382
+
+| section | thread-seconds | share | ms/tile |
+| --- | --- | --- | --- |
+| qk (`simd_gemm_nc`) | 264.04 | 42.8% | 0.645 |
+| pv (`simd_gemm`) | 136.63 | 22.1% | 0.334 |
+| softmax (max, rescale, exp-sum) | 100.25 | 16.2% | 0.245 |
+| mask (`fa_mask_tile` + -inf pad) | 57.21 | 9.3% | 0.140 |
+| kpack (K widened to f32, transposed) | 46.58 | 7.5% | 0.114 |
+| vpack (V widened to f32) | 6.56 | 1.1% | 0.016 |
+| post (scale, pad, softcap, add) | 6.34 | 1.0% | 0.015 |
+| total | 617.60 | | 1.509 |
+
+### 49.5 What this corrects
+
+**Attention is not imbalanced.** 617.60 thread-seconds is essentially 8 x 77 s, so all eight
+threads are busy for the whole of the op. An earlier reading in this session - 280.8
+thread-seconds against 8 x 72.5 s of wall time, hence "48% utilisation, the op is balance
+bound" - was an artefact of dividing nanoseconds by 2.2e9 after the timer was switched from
+`rdcycle`. Every figure in that reading was 2.2x low. The balance hypothesis, and the "half
+the FA time is unaccounted" claim built on it, are withdrawn: nothing is unaccounted, and
+§39's result that longest-first chunk ordering makes FA *worse* now has a simple reading,
+which is that there was no imbalance to fix and only cache thrashing to lose.
+
+**The GEMMs are not slow in situ.** A tile spends 0.645 ms in QK and 0.334 ms in PV, and
+`scripts/simd_gemm_bench.py` measures the same two calls in isolation at 0.496 ms and
+0.246 ms:
+
+| call | isolated | in situ | ratio |
+| --- | --- | --- | --- |
+| QK M=512 K=128 N=64 | 0.496 ms | 0.645 ms | 1.30 |
+| PV M=512 K=64 N=128 | 0.246 ms | 0.334 ms | 1.36 |
+
+The 1.3x is operand traffic and the padded 512-row tile, not a defect. So the rate gap in
+§47 has a different cause than the one implied there: it is not that the kernel is bad, it
+is that attention performs 409,382 tile-GEMMs, which is 48 per prompt token.
+
+**The tile count is the surprise.** A causal pass over 8511 tokens with `GGML_FA_TILE_Q`
+512 is 17 q tiles against 133 kv tiles, about 1,130 pairs, and 40,938 per layer are
+executed - a factor of 36. Roughly 16 of that is the head loop (the counter sits inside
+it), and the remainder is the causal skip not paying off plus partial tiles. Heads were
+missing from this session's arithmetic until the counter was added, which is why the MAC
+totals kept refusing to reconcile. Any MAC estimate for attention here must include
+`n_head`.
+
+### 49.6 The one clean opportunity: QK runs at half vector width
+
+`vlenb = 128`, so an f32 LMUL=4 vector holds 128 elements. `simd_gemm_bench.py` on
+synthetic f32 buffers:
+
+| shape | rate |
+| --- | --- |
+| QK `simd_gemm_nc` M=512 K=128 **N=64** | **8.46 GMAC/s** |
+| QK, same but N=1024 | 16.69 GMAC/s |
+| PV `simd_gemm` M=512 K=64 **N=128** | 17.05 GMAC/s |
+| PV, same but N=1024 | 15.37 GMAC/s |
+
+N=64 uses half the vector, and the same kernel at N>128 is exactly twice as fast. PV already
+has N=DV=128, which is why it is whole. QK's 0.645 ms/tile, measured against 8.46 GMAC/s,
+is consistent with the call being width-limited and not bandwidth-limited.
+
+Running QK over two adjacent KV tiles at once (N=128) doubles its width, and it is
+bit-exact: each output element's accumulation order over `kk` is unchanged when N changes -
+the ukernel issues one `vfmacc` per kk per row regardless of how many columns a vector
+holds - so 512x128 scores are the same bits as two 512x64 scores, and the existing
+per-64-column softmax bookkeeping can run unchanged on the two halves. QK is 42.8% of
+attention and the QK GEMM is about half of a tile's time, so this is worth roughly 16 s of
+the 77 s attention wall, or 5% of 10k prefill.
+
+That is worth doing and it is not worth 173 tok/s. The target remains out of reach on this
+hardware for the reason §47 gives, and §49 changes only which parts are cheap.
+
+### 49.7 Correction carried here
+
+Two claims recorded earlier in this session are withdrawn by this section: "FA is 48%
+thread-utilised / balance bound" (49.5) and "the QK GEMM is 20x slower in situ than in
+isolation" (49.5). Both came from the wrong divisor and a MAC model that omitted heads.
