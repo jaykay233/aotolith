@@ -4707,3 +4707,195 @@ confounded and the measurement would not attribute either.
 
 `Q_TILE` stays at 512. The 256 build is not adopted and the tree is unchanged; the A/B
 harness is `scripts/ab_fa_qtile.sh`.
+
+## 57. The 10k budget after the FA work, and what the 200 tok/s target actually requires
+
+Section 27.5.1 measured this profile when the run took 396 s. Two accepted changes since then
+moved it, so the budget is re-measured rather than carried forward. Everything below is
+`GGML_OP_PROFILE=1`, 8511 tokens, one ubatch, `-t 8 -b 10240 -ub 10240 -n 1`.
+
+### 57.1 The profile
+
+`op-profile: total=296267.5ms barrier=14676.8ms (5.0%)`, prompt eval 296.71 s, 28.68 tok/s.
+
+| op | calls | time | share | vs §27.5.1 |
+|---|---|---|---|---|
+| `MUL_MAT_ID` | 240 | 68 179.5 ms | **23.0%** | 68.4 s |
+| `GATED_DELTA_NET` | 60 | 62 492.9 ms | **21.1%** | 63.0 s |
+| `FLASH_ATTN_EXT` | 20 | 59 846.3 ms | **20.2%** | **119.4 s** |
+| `MUL_MAT` | 782 | 41 457.2 ms | **14.0%** | 44.4 s |
+| `MAP_CUSTOM1` | 80 | 16 095.7 ms | 5.4% | 18.4 s |
+| `SSM_CONV` | 60 | 9 457.6 ms | 3.2% | **32.7 s** |
+| `CONCAT` | 60 | 7 349.4 ms | 2.5% | 14.2 s |
+| `ADD` | 860 | 4 525.1 ms | 1.5% | 10.97 s combined |
+| `UNARY` | 340 | 3 542.1 ms | 1.2% | |
+| `MUL` | 300 | 3 164.5 ms | 1.1% | |
+| `RMS_NORM` | 382 | 2 293.0 ms | 0.8% | |
+| `ARGSORT` | 80 | 1 041.8 ms | 0.4% | |
+| `GLU` | 160 | 994.6 ms | 0.3% | |
+| rest | | < 1 s | < 0.5% | |
+
+The 99 s between 396.1 and 296.3 attributes almost entirely to three items:
+`FLASH_ATTN_EXT` -59.6 s (sections 53.2 and 54.4), `SSM_CONV` -23.3 s (sections 29-30), and
+`CONCAT` -6.9 s. Everything else moved by less than 3 s, which is the check that the
+accounting closes.
+
+Four ops now hold 78% of the run: `MUL_MAT_ID` 68.2, `GATED_DELTA_NET` 62.5,
+`FLASH_ATTN_EXT` 59.8, `MUL_MAT` 41.5.
+
+### 57.2 The expert read is at the ceiling and is not overlapped
+
+```
+[moe-ssd] prefill #2 unique/l=237 miss=9467 hit=0 pack=40/40 pread_wall=15475ms
+          pread_sum=88408ms bytes=15976MiB par=5.71 io=1032MiB/s
+          readall=15976MiB runs=726 avg_run=13.0 zerocopy=1%
+```
+
+- 15 976 MiB at 1032 MiB/s is the device ceiling measured in section 27.1 (1.05 GB/s), and
+  `par=5.71` confirms the reads are already issued in parallel. The bus cannot be asked for
+  more.
+- `MAP_CUSTOM1` is 16.1 s against `pread_wall` 15.5 s, so the reads are paid **inline**: the
+  compute threads block on them at each layer boundary. `pfskip=0 pfhit=0 usedpf=0` says the
+  built-in lookahead machinery is not engaged.
+- The duty cycle is therefore 15.5 s in 296.3 s, 5%. Hiding it is worth about 15 s, and it is
+  free of any numerical risk because it changes only when the read is issued.
+
+This is a different claim from section 27.6, which falsified `posix_fadvise` prefetch. fadvise
+is advisory and does not issue the read on a worker thread; `LLAMA_MOE_LOOKAHEAD_PREFETCH`
+does. The distinction is testable and section 58 tests it.
+
+### 57.3 What 200 tok/s requires, in arithmetic
+
+The measured engine-eligible GEMM work at this shape:
+
+| op | time | rate | MACs |
+|---|---|---|---|
+| `MUL_MAT_ID` | 68.18 s | 125.7 GMAC/s (§44) | 8.569 TMAC |
+| `MUL_MAT` | 41.46 s | 289 GMAC/s (§41) | 11.98 TMAC |
+| `FLASH_ATTN_EXT` | 59.85 s | - | 0.297 TMAC (§27.5.1) |
+| total | | | **20.85 TMAC** |
+
+The IME2 peak measured in section 41 is 747 GMAC/s. So all of this GEMM work, at 100% of
+engine peak with no stalls, is **27.9 s** - which on its own would be 305 tok/s.
+
+That number is the ceiling, not a plan, because it leaves out everything that is not a GEMM:
+
+| item | time |
+|---|---|
+| `GATED_DELTA_NET` | 62.5 s |
+| `SSM_CONV` | 9.5 s |
+| `CONCAT` | 7.3 s |
+| elementwise (`ADD`/`UNARY`/`MUL`/`GLU`/`RMS_NORM`) | 14.5 s |
+| barrier | 14.7 s |
+| expert read | 15.5 s |
+
+Those add to 124 s. GEMMs at engine peak plus this, unchanged, is 152 s, 56 tok/s.
+
+200 tok/s at 10k is 8511 tokens in 42.5 s. Against a 27.9 s GEMM floor that leaves 14.6 s for
+the linear-attention ops, the convolutions, the elementwise work, the barriers and the reads
+combined. **The target is reachable only if the whole graph runs on the engine at high
+utilization, not merely the matrix multiplies.**
+
+The current standing against that bar: 20.85 TMAC in 296.3 s is 70 GMAC/s, **9.4% of the
+747 GMAC/s peak**. The gap to 200 tok/s is a factor of 8.7 in effective engine utilization.
+
+### 57.4 Which engine ports exist and which do not
+
+Established from the tree, not assumed:
+
+| op | engine status |
+|---|---|
+| `MUL_MAT`, Q4_0, dense | **on IME2 already**, `ime2::gemm_kernel_i8i4_hp` at `ime.cpp:276` with the `hp` packer bound
+at `ime.cpp:278`, 289 GMAC/s, and it is inside the anchored numerical stream because the reference md5 is produced by this build |
+| `MUL_MAT_ID`, MoE | **not on IME2 for prefill**. `ime2_kernels.cpp` has `moe_m2_gemm_kernel_i8i4` / `i8i5`, and `m2` is M = 2, i.e. the decode shape. There is no large-M MoE engine kernel |
+| `FLASH_ATTN_EXT` | no engine kernel; the tiled path is RVV `simd_gemm` in f32 (sections 49-56) |
+| `GATED_DELTA_NET` | no engine kernel; RVV f32 (section 24) |
+| `SSM_CONV` | RVV `ssm_conv_rvv.cpp`, no engine kernel |
+
+Two consequences worth stating plainly.
+
+First, the fact that dense `MUL_MAT` already runs Q4_0 on IME2 and the standard anchor still
+reproduces is the important precision evidence: **the IME2 int8 path is inside the reference
+stream already**, so a MoE engine kernel is not automatically excluded by the invariant. The
+blocker is that no large-M MoE kernel exists, not that the engine is numerically inadmissible.
+This is the same conclusion section 25.3 reached from the other direction.
+
+Second, the largest single op, `MUL_MAT_ID` at 68.2 s, is the one with a decode-shaped engine
+kernel already written and no prefill-shaped one. Writing that kernel is the highest-value
+single item available, and on the numbers above it is worth up to 68.2 - 11.5 = 57 s, which
+would take the run to about 239 s, 35.6 tok/s. Real, and still 5.6x from the target.
+
+### 57.5 Where this leaves the objective
+
+Prefill is 28.68 tok/s against a 200 tok/s target, and decode is 2.4-2.8 tok/s against 20.
+Both are single-digit percentages of what the hardware's own engine can do. Neither is
+reachable by the tuning of the current CPU-side kernels that sections 44-56 have been doing:
+those sections have produced -99 s of 396 s, which is real, and it moved prefill from 21.5 to
+28.7 tok/s.
+
+The honest statement of the remaining distance is that 200 tok/s needs an engine port of
+`MUL_MAT_ID` (large M), `GATED_DELTA_NET`, `FLASH_ATTN_EXT` and `SSM_CONV`, plus overlap of
+the expert read. That is the scope. Sections 58 onward are written against it.
+
+## 58. Falsified: the lookahead prefetch cannot hide the prefill expert read
+
+Section 57.2 left 15.5 s of expert read paid inline and 5% of the run idle on the bus. The
+tree has a prefetch mechanism and it reports its own state, so this was testable rather than
+assumed. It does not apply.
+
+### 58.1 What the mechanism is
+
+`src/llama-moe-slot.cpp:117` documents it in one line:
+
+```
+// Next-layer router x current hidden (attn_post_norm). Decode only.
+// LLAMA_MOE_LOOKAHEAD_PREFETCH=1.
+```
+
+It predicts layer `k+1`'s routing by applying the next layer's router to the current hidden
+state, which is the `attn_post_norm` output available before layer `k`'s MoE runs. That
+premise holds only for a single token. In prefill, layer `k+1`'s hidden state does not exist
+until layer `k`'s MoE output has been added back, so the routing of the next layer is a
+genuine serial dependency and cannot be known early. The layer's own routing is known, but
+so are all 8511 tokens' rows, and the read cannot be started before the router that produces
+it.
+
+### 58.2 The A/B
+
+Two interleaved rounds, 10k, `-ub 10240 -n 1`:
+
+| round | `LOOKAHEAD_PREFETCH` off | on |
+|---|---|---|
+| 1 | 297.56 s / 28.60 tok/s, `pread_wall` 16 577 ms | 298.51 s / 28.51 tok/s, `pread_wall` 15 960 ms |
+| 2 | 299.31 s / 28.44 tok/s, `pread_wall` 16 268 ms | 298.67 s / 28.50 tok/s, `pread_wall` 15 799 ms |
+| mean | **298.44 s / 28.52** | **298.59 s / 28.51** |
+
+Neutral to 0.15 s, and `pfhit=0` in all four runs, which is the mechanism declining to arm
+rather than arming and missing. `pread_wall` did fall by about 600 ms with the flag set, so the
+variable is read and does perturb read scheduling; the stall is simply not at the layer
+boundary it would have to hide.
+
+### 58.3 What the 15.5 s actually needs
+
+The read is 237 unique experts per layer, issued in runs (`avg_run=13.0`, `max_run=114`,
+`syscalls=12.2%` of an unsorted read, section 28) across 6 IO threads at `par=5.71`. It
+finishes in `pread_wall` 15.5 s and `MAP_CUSTOM1` is 16.1 s, so compute starts only after the
+batch completes.
+
+Hiding it requires intra-layer pipelining: issue the read for expert `i+1` while the GEMM for
+expert `i` runs, and start computing on the first expert rather than the last. That is
+independent of the routing dependency, because the expert list for the layer is already known.
+It changes only when a read is issued, so it is numerically free, and its value is bounded by
+15.5 s (5.2%) - 296.3 s to about 281 s, 30.3 tok/s.
+
+It is worth doing, but it is worth 5%, and the target is a factor of 7. It is recorded here as
+the next scheduling item rather than as a route to 200 tok/s.
+
+### 58.4 Where the prefetch knob is genuinely useful
+
+The mechanism is not dead code: it is the decode-side predictor, and decode at `B=1` is exactly
+the shape it was written for. Section 55 measured decode at 2.4-2.8 tok/s with `hit=0` on
+residency; a working next-layer prediction is one of the few things that could raise that,
+because at `M=1` the layer's read is 8 experts, the router is cheap, and the entire step is
+latency-bound. So this experiment closes a prefill hypothesis and leaves a decode one open,
+which is where the remaining decode work in section 55.6 points anyway.
