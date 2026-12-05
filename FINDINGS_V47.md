@@ -3065,3 +3065,87 @@ attention table would have found it. The 53.76 s only became visible when the wh
 pass was profiled as one list after the tree changed. Profiling the full op list on
 the current tree, before optimising any part of it, is cheaper than reasoning about
 which part matters.
+
+## 38. Fusing the delta-net passes makes it slower, so it is not bandwidth bound
+
+`GATED_DELTA_NET` is 62.42 s of the 316.35 s pass (19.8%) at 7.5 GMAC/s. Per token per
+head it streams the `S_v x S_v` state four times:
+
+```
+1. decay         S *= exp(g)          read 64 KB + write 64 KB
+2. delta dot     delta[j] = dot(Mj,k) read 64 KB
+3. outer product Mj += k * delta[j]   read 64 KB + write 64 KB
+4. attn dot      attn[j] = dot(Mj,q)  read 64 KB
+                                      ---------------------------
+                                      384 KB per token-head
+```
+
+At `S_v = 128` that is 64 KB of state; 16 heads over 8 threads is 128 KB per thread
+against a 64 KB L1, and 384 KB x 16 x 8511 x 30 layers is 1.5 TB, which at 62.42 s is
+24.5 GB/s. Both facts point at the L2, so the obvious move is to stop streaming it four
+times.
+
+Every one of those steps is row-local: `delta[j]` depends only on row `j`, the update
+touches only row `j`, and `attn[j]` depends only on row `j`. Nothing reads another row's
+result, and `delta[j]` was always consumed by its own row immediately, so the array was
+never needed. `scripts/gdn_fuse.py` collapses the four passes into one that reads a row,
+decays it, dots it against `k`, updates it, dots it against `q` and writes it back -
+128 KB instead of 384 KB per token-head.
+
+| 10k | prefill | `GATED_DELTA_NET` |
+|---|---|---|
+| four passes | 316.35 s | 62.42 s |
+| one fused pass | 320.02 s | **67.48 s** |
+| delta | +3.67 s | **+5.06 s (+8.1%)** |
+
+Three-times less traffic made it 8% slower, so the traffic was not the constraint.
+
+### 38.1 What the four passes were buying
+
+The separate passes each iterate 128 independent rows. That gives the vector unit 128
+independent chains to interleave, so the loads of one row overlap the arithmetic of
+another and the per-row result latency is hidden. Fusing serialises `dot(row,k)` ->
+`mad(row)` -> `dot(row,q)` on a single row, so every step waits for the previous one and
+the pipeline stalls on exactly the dependency the split passes had hidden.
+
+The 24.5 GB/s figure is real, but it is the rate at which an ILP-starved kernel happens
+to consume memory, not a ceiling it is pressed against. That is the same error as §35.2's
+8.83 GB/s, from the opposite direction: a rate that matches a plausible ceiling is not
+evidence that the ceiling binds. The experiment above is the evidence, and it says this
+kernel wants *more* independent work in flight, not less traffic.
+
+Reverted. The lesson generalises to every kernel in this tree that touches a large state
+per step: on this core, splitting a row-local computation into passes that each sweep all
+rows is a performance feature, not an oversight. It should not be "fused" without a
+measurement.
+
+### 38.2 Where the pass stands
+
+After §37 (adopted) and §38 (reverted), from the run that confirmed the revert:
+
+| op | time | share |
+|---|---|---|
+| `FLASH_ATTN_EXT` | 72.85 s | 22.8% |
+| `MUL_MAT_ID` | 68.25 s | 21.4% |
+| `GATED_DELTA_NET` | 62.66 s | 19.7% |
+| `MUL_MAT` | 41.50 s | 13.0% |
+| `MAP_CUSTOM1` (expert install) | **19.60 s** | 6.1% |
+| `CONCAT` | 7.40 s | 2.3% |
+| total | 319.08 s | **26.67 tok/s** |
+
+The two post-§37 measurements are 316.35 and 319.08 s, a 0.9% spread that §32's drift
+rule covers. `MAP_CUSTOM1` is the one op whose share depends on the page cache rather
+than the code: it read 27.16 s in the first profile and 19.60 s here for the same
+binary, because the earlier run was the first to touch 15.98 GB of expert weights after
+a rebuild. Its own log puts 19.67 s of it in `pread_wall`, which is 812 MiB/s against
+the 1.05 GB/s device ceiling from §27 - so the work left there is the 20% gap to the
+device, not a code change, and the op should be reported with its cache state attached.
+
+The two remaining large items with measured headroom are `MUL_MAT_ID` (125 GMAC/s
+against the 338 GMAC/s IME2 peak, 37%) and the attention GEMMs.
+
+The two remaining large items with measured headroom are `MUL_MAT_ID` (125 GMAC/s
+against the 338 GMAC/s IME2 peak, 37%) and the attention GEMMs. `MUL_MAT_ID` is the one
+that needs the per-row-scale `m4` kernel: batching four rows through the matrix engine
+is bit-exact only if each row carries its own Q4_0 sub-block scale, and the shared-scale
+version was already rejected for changing the output.
