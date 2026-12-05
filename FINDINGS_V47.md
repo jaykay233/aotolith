@@ -5603,3 +5603,67 @@ LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH=8
 `pfskip=11-16` per run is the remaining loss: an arm is discarded when the previous prefetch has not
 finished, so the worker is already close to saturated. Deeper prefetch does not help for that
 reason, and cutting the skip means reading less per arm rather than reading more often.
+
+## 69. Root cause: this model's MoE GEMM has no multi-row kernel at all, because of a `constexpr` branch
+
+`MUL_MAT_ID` runs at 125.6 GMAC/s in prefill (§57), i.e. 15.7 GMAC/s per core, which is the m1 rate
+(18.1 measured standalone) rather than anything near m4 (47.0). That looked like a dispatch
+oversight, since prefill has ~266 rows per expert and the row loop already exists. It is not an
+oversight; it is a compile-time branch, and the branch is unambiguous:
+
+`ime.cpp:582`, inside the IME2 kernel selection for `block_q4_0`:
+
+```cpp
+if constexpr (INTER_SIZE == 256) {
+    gemm_kernel       = spacemit_kernels::ime2::gemm_kernel_i8i4_hp;
+    quantize_a_row_i8 = spacemit_kernels::rvv::quantize_a_row_i8_hp;
+    block_stride_a    = spacemit_kernels::q8_hp_blk_size(a_blk_len, true, true);
+    set_kernel_impl   = true;
+} else {
+    gemm_kernel        = spacemit_kernels::ime2::gemm_kernel_i8i4;
+    moe_gemm_kernel_m2 = spacemit_kernels::ime2::moe_m2_gemm_kernel_i8i4;
+    ...
+}
+```
+
+`moe_gemm_kernel_m2` is assigned **only in the `else`**. This model is Q4_0 with INTER_SIZE 256 -
+`ime.cpp:1244` instantiates `tensor_traits<block_q4_0, 256, 32>`, and the presence of the hp packers
+confirms it - so the `if` branch is taken and `moe_gemm_kernel_m2` stays null.
+
+The MoE forward path then does what it does when that pointer is null (`ime.cpp:851`, `:884`): it
+falls through to the single-row `gemm_kernel`, one row at a time, at m1 throughput.
+
+**And the hp family has no MoE kernel to wire up.** The exported MoE multi-row symbols are
+
+```
+ime_kernels.h:129   moe_m2_gemm_kernel_i8i4
+ime_kernels.h:159   moe_m2_gemm_kernel_i8mxfp4
+ime_kernels.h:179   moe_m2_gemm_kernel_i8i5
+```
+
+No `moe_m2_gemm_kernel_i8i4_hp`. So this is not a "flip the pointer" fix, which is the same
+conclusion §60.5.2 reached from the other direction: the hp kernels take a group-shared scale, and
+the four-row one reads slot 0 for all four rows by definition (`gemm_kernel_i8i4_hp_mrow_ref`,
+`ime2_kernels.cpp:325`).
+
+This also explains the asymmetry between the two GGML ops in the same prefill run:
+
+| op | path | rate | per core |
+|---|---|---|---|
+| `MUL_MAT` (dense) | hp with `quantize_a_4row_i8`, reaches `hp_m4` | 289 GMAC/s | ~36 |
+| `MUL_MAT_ID` (MoE) | hp, `count_m = 1` forced by the null m2 | 125.6 GMAC/s | 15.7 |
+
+Dense gets row batching because `quantize_a_4row_i8` is always wired in the traits; MoE does not
+because its batched entry point was never written for the hp format.
+
+**What this prices.** At the `hp_m4` rate of 47.0 GMAC/s/core, `MUL_MAT_ID` falls from 68.2 s to
+about 26 s, taking 10k prefill from 296 s toward 254 s (28.7 -> 33.4 tok/s). That is the 2.6x §60.5
+measured, and it stays blocked on the precision invariant: a working kernel must read each row's own
+subblock scale, which none of the existing hp multi-row code does. The work item is a new
+reference + asm pair, not a dispatch change.
+
+One check worth doing before writing the asm: `moe_m2_gemm_kernel_i8i4` takes two independent row
+pointers (`src_workspaces[0..1]`) and two independent output pointers, so the two-row interface is
+already the right shape for MoE rows that differ. Studying how it reads two A scales is the cheapest
+route to the hp version, since the non-hp family evidently solved per-row scaling for MoE without
+the group-shared constraint.
