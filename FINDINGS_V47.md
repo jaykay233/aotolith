@@ -3322,3 +3322,110 @@ f32 SIMD rate as the constraint.
 `MUL_MAT_ID` is therefore the item to build. At 125.6 GMAC/s the per-row-scale `m4`
 kernel has a 2.7x ceiling against 21.6% of prefill, and it is the only remaining change
 whose headroom is measured rather than modelled.
+## 43. The KV tile height is worth 6.6% of prefill and cannot be used
+
+§41 left `FLASH_ATTN_EXT` with no explanation for its rate: 0.33 IPC at LMUL=4, insensitive
+to halving the instruction count, and insensitive to the chunk schedule. That points at
+memory rather than arithmetic, so the next step was to count what each tile actually
+moves. At `Q_TILE = 512`, `DK = DV = 256`, `KV_TILE = 64`:
+
+| buffer | size | touched per KV tile |
+|---|---|---|
+| `Q_q` | 512 KB | read by the QK GEMM |
+| `KQ` | 128 KB | written, scaled, masked, softmaxed, read by PV |
+| `mask32` | 128 KB | read |
+| `VKQ32` | 512 KB | **read and rewritten by the PV GEMM** |
+| `K_f32` / `V32` | 64 KB each | written, read |
+
+The standout is `VKQ32`: the PV GEMM uses `simd_gemm`, not `simd_gemm_nc`, so every KV tile
+loads 512 KB of accumulator and stores it back - 1 MB per tile on its own. The softmax
+rescales the same buffer again whenever the running max grows. Both costs are charged per
+tile, so tile height is the lever. Shrinking the tile confirmed the accounting, and
+doubling it produced a real 6.6% win that fails a regression anchor.
+
+### 43.1 Smaller tiles: slower, in the proportion the accounting predicts
+
+| 10k | prefill | tok/s |
+|---|---|---|
+| `KV_TILE = 64` (baseline) | 316.5 s | 26.89 |
+| `KV_TILE = 32` | 360.2 s | **23.63** |
+| `KV_TILE = 16` | 448.6 s | **18.97** |
+
+Halving the tile height adds 13.8%, quartering it adds 41.8%. Halving the tile doubles the
+number of PV GEMM calls, hence doubles the 1 MB per-tile accumulator round trip, and the
+per-tile softmax and rescale overhead doubles with it. The rescale is the sharper term - it
+multiplies the 512 KB accumulator by `ms` per row across the whole tile - so the 16-token
+tile, which quadruples both costs, is 42% slower despite doing identical MAC work.
+
+### 43.2 Larger tiles: 6.6% faster, and rejected by the masked anchor
+
+Raising `GGML_FA_TILE_KV` needs the K-pack scratch bound raised with it;
+`fa_k_pack_transposed` asserted `kv_tile <= 64` and sized its stack scratch for 64 rows.
+`scripts/fa_k_pack_bound.py` lifts that to 128 (`float scratch[128 * BLK_D]`, 16 KB of
+stack); the gather and scatter loops already took the tile height as an argument.
+
+Run as one adjacent sequence, in order 256, 64, 128, so the deciding pair is not a
+cross-build comparison:
+
+| 10k | prefill | tok/s | `FLASH_ATTN_EXT` |
+|---|---|---|---|
+| `KV_TILE = 64` | 317.18 s | 26.83 | 78.71 s |
+| `KV_TILE = 128` | **296.14 s** | **28.74** | **63.48 s** |
+| `KV_TILE = 256` | 327.03 s | 26.03 | 97.76 s |
+
+128 is -21.0 s (**-6.6%**) on prefill and -19.2% on `FLASH_ATTN_EXT`. A second run of the
+same pair gave 296.29 s against 296.14 s, so the effect is far outside the noise band.
+256 overshoots: `KQ`, `mask32` and `VKQ32` each become 512 KB per thread, the per-thread
+working set grows from 1.8 MB to 2.6 MB, and attention loses back more than the halved
+accumulator traffic won.
+
+So the tile height does have an interior optimum at 128, and the accumulator accounting
+finds it.
+
+It is not admissible. The masked 435-word anchor fails:
+
+| anchor | `KV_TILE = 64` | `KV_TILE = 128` |
+|---|---|---|
+| standard, `-n 60` | `538a01ea67932df3700293ec90255be0` | `538a01ea67932df3700293ec90255be0` |
+| masked 435 words, `-ub 1024 -n 32` | `9df75ffe92613a3f028587a53f6e69da` | **`ea898c38098305105cc384c81476618e`** |
+| 10k, `-ub 10240 -n 32` | `35abb48ddafd70f4e11bf3b063dbd7ba` | `35abb48ddafd70f4e11bf3b063dbd7ba` |
+
+The tile loop is an online (running-max) softmax: `M[tq]`, `S[tq]` and a rescale of
+`VKQ32` are updated per KV tile, so the tile height selects the order in which the maxima
+arrive and therefore the sequence of `expf(Mold - Mnew)` factors. Two of the three anchors
+do not see it. The 10k pass is not evidence of anything - over 8511 tokens the running max
+settles within the first few tiles and the generated 32 tokens are robust to the
+renormalisation difference - and the standard prompt is too short to notice.
+
+Reverted. `GGML_FA_TILE_KV` is back at 64 and both anchors reproduce.
+
+### 43.3 What this says about the anchor set
+
+The three anchors are not interchangeable. §32 validated `Q_TILE` sweeps on all three
+because `Q_TILE` only regroups rows: each row still walks the same KV tiles in the same
+order, so the anchors are structurally insensitive to it and their agreement was expected.
+`KV_TILE` is the opposite - it is exactly the quantity the online-softmax loop iterates
+over - and the masked 435-word prompt is the only anchor in the set that reports it.
+
+Any future change to the KV loop should be gated on the 435-word anchor first. A 6.6%
+prefill win was in hand and it would have been recorded as adopted on the strength of the
+10k anchor alone.
+
+### 43.4 Where this leaves attention
+
+The per-tile accumulator round trip is now identified as the dominant term, and the
+measurement says it is not reachable: halving it requires doubling the tile height, which
+changes the running-max order, which the numerics forbid. The one restructuring that would
+preserve the order - deferring the PV GEMM across a pair of tiles so the accumulator is
+loaded once - is blocked by the rescale that must happen between them, because the
+accumulator does not yet contain the first tile's contribution when the second tile's max
+arrives.
+
+Two-pass attention (global max first, then one PV pass with no rescale) would remove the
+rescale entirely and make the tile height free, at the cost of a second QK pass over every
+tile, which is roughly half of attention again. It is the only structure in sight that
+both removes this cost and stays bit-exact, and it is not obviously a win.
+
+Measured, for the record, at `KV_TILE = 128`: `Q_TILE = 256` gives 294.72 s against 296.29 s
+for `Q_TILE = 512`, a 0.5% difference that is smaller than the run-to-run spread and is
+not a reason to change the tile.
