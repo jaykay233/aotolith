@@ -5362,3 +5362,55 @@ still leaves a factor of 5.1, and the remaining budget is compute and install, n
 - `MUL_MAT` is already at DRAM speed and cannot be improved without reading fewer bytes.
 
 Reproducing the win needs no code: it is two flags. Reproducing the remaining 5.1x does.
+
+### 64.2 Splitting the pools: decode at 4, prefill at 8
+
+`-t` and `-tb` are separate, so the decode win does not have to cost prefill anything. Measured
+with `-t 4 -tb 8`, `LLAMA_MOE_IO_THREADS=4`, bank 768, and the log confirming the split took
+effect (`n_threads = 4 (n_threads_batch = 8)`):
+
+| run | wall | prompt eval | tok/s |
+|---|---|---|---|
+| 10k prefill, `-t 4 -tb 8`, io 4 | 316 s | 303.18 s | **28.07** |
+| §57 baseline, `-t 8`, io 6 | - | 296.27 s | 28.7 |
+
+So the whole thread-split change costs 2.3% of prefill (inside this board's drift, and it is the
+direction that loses) while paying 26% on decode. That is the right trade.
+
+The 2.3% is also explicable rather than mysterious: prefill was measured here with `io_threads=4`
+where §57 used 6, and prefill issues 228-239 unique expert reads per layer against decode's 8, so
+it has more use for io workers than decode does. Decode's io=4 versus io=6 difference is 2%
+(255.3 vs 260.8 ms), so if prefill turns out to care, `LLAMA_MOE_IO_THREADS=6` is the safe
+setting and costs almost nothing on decode.
+
+**All three anchors at the new configuration:**
+
+```
+standard  -p "The capital of France is" -n 60   -> 538a01ea67932df3700293ec90255be0
+masked    435-word /tmp/p512.txt -ub 1024 -n 32 -> 9df75ffe92613a3f028587a53f6e69da
+10k       /tmp/p10k.txt -ub 10240 -n 32         -> 35abb48ddafd70f4e11bf3b063dbd7ba
+```
+
+All three are the reference streams, so every gain in §62-64 is numerically free. Standing state:
+
+| | now | target | gap |
+|---|---|---|---|
+| decode | 3.92 tok/s (255.3 ms/token) | 20 tok/s | 5.1x |
+| 10k prefill | 28.07 tok/s (303.2 s) | 200 tok/s | 7.1x |
+
+### 64.3 Where the remaining 5.1x has to come from
+
+Both gaps now point at the same place, and it is not scheduling. From §62's profile, per decode
+token: install 123 ms at 5.0 GB/s, dense `MUL_MAT` 88 ms already at DRAM speed, `MUL_MAT_ID` 73
+ms, barrier 170 ms of which the excess over a balanced run is 1.50x. Three items, in order of
+what the measurements support:
+
+1. **The 1.50x imbalance.** Thread 0 waits 3911 ms of 11681 ms. `-t 4` cut into it but the run
+   has not been re-profiled, so the current imbalance is unmeasured. This is the cheapest next
+   measurement and the largest single factor.
+2. **The install at 5.0 GB/s.** Thread count provably does not move it (§62), so it needs the
+   reads issued differently - the leading candidate is overlapping layer L+1's fetch with layer
+   L's GEMM, which is numerically free.
+3. **`MUL_MAT_ID` at 73 ms.** This is where the four-row kernel is worth 2.6x, and §60.5.2
+   established the price: a new reference + asm pair, because the existing layout shares one
+   scale across each group of four rows by definition.
