@@ -4284,3 +4284,48 @@ K-accumulation structure does not change, so a correct per-row packer should be 
 to four 1-row calls by construction. That is what makes this worth finishing rather than
 falsifying: it is the one remaining lever with a measured 2.6x on the kernel, and its
 blocker is arithmetic this file already contains in per-row form thirty lines above.
+
+### 52.4 Correction: the 4-row packer is not dormant
+
+52.1 repeated the recorded `m4-gap` note that prefill never reaches the 4-row kernel. A
+one-line probe in `quantize_a_4row_i8_hp` contradicts that: it prints during a plain
+prefill run of `/tmp/p512.txt` with `-ub 1024`. The entry condition at `ime.cpp:375` is
+`rows_tobe_handled == row_align`, and with `INTER_SIZE == 256` the hp packer is non-null, so
+any expert that receives four or more tokens in one task takes the 4-row path. At prefill
+token counts that is every expert.
+
+That reverses what the previous paragraph means. The two anchors this file has been
+checking are produced by a build that already quantises four rows against a shared
+subblock scale, and both still hold:
+
+```
+538a01ea67932df3700293ec90255be0   standard prompt, -n 60
+9df75ffe92613a3f028587a53f6e69da   435-word prompt, -ub 1024 -n 32
+```
+
+So the shared scale is inside the accepted numerics, and switching to per-row scales would
+be a change to the reference stream rather than a free recovery of accuracy. The invariant
+is that greedy decode reproduces the reference stream, and the reference stream is the one
+this build emits. That makes the 2.6x unavailable: it is not blocked by a layout, an
+arithmetic bug or a missing kernel — it is blocked by the invariant, because the faster
+kernel's scale granularity is part of what defines the answers.
+
+Section 52.1-52.3 are kept as written because the layout analysis and the location of the
+shared maximum are correct and useful; only the assumption about whether the path runs was
+wrong, and it was wrong in a way that changes the conclusion.
+
+### 52.5 Where the remaining headroom actually is
+
+With the 4-row kernel in use, `MUL_MAT_ID` runs at 15.7 GMAC/s per thread against roughly
+18 GMAC/s for the 1-row kernel measured in isolation. The group path is therefore already at
+87% of the kernel it calls, and the 47 GMAC/s single-core figure does not transfer to the
+real op. The remaining 13% is the whole of what a better MoE schedule could win without
+touching numerics, which puts a ceiling of about 1.15x on the 68.2 s item, or 9 s of the
+396 s profile.
+
+That is the shape of the whole problem now. Every large item in the 10k profile has been
+taken to a measured bound: attention GEMMs to the register file (51), GDN to the f32 vector
+unit at 1.33 MAC/cycle (50), `MUL_MAT` to 289 GMAC/s, expert reads to the 1.05 GB/s device
+ceiling, and `MUL_MAT_ID` to the scale granularity that defines the reference stream. The
+sum of the remaining identified wins is single-digit percent against a target that needs
+7x.
