@@ -5155,3 +5155,29 @@ Three faults, each of which hid the result behind a silent early exit rather tha
 `scripts/hp_4row_exit_fix.py`, `hp_4row_single_thread.py`, `hp_4row_milestones.py` and
 `hp_4row_scale_probe.py` are the successive patches that isolated these; all four now no-op
 against the reverted tree, and the tree carries only the §60 packer plus its self-check hook.
+
+### 60.5.2 The four-row layout shares one scale by definition, not by accident
+
+The reference implementation the asm is written against settles what the layout means. In
+`gemm_kernel_i8i4_hp_mrow_ref<MB_ROWS, NB_COLS>` (`ime2_kernels.cpp:325`) the payload and the
+`a_sum` trailer are both per-row, but the two scales are not:
+
+```c
+_Float16 * a_sum_row       = (_Float16 *) (a_data + a_subblk_stride * k_subblks_per_superblk);
+_Float16 * a_scale_avg_row = (_Float16 *) (a_data + a_nrow_block_stride - sizeof(_Float16) * MB_ROWS);
+_Float16   scale_factor    = a_scale_avg_row[0];                       // slot 0 only
+...
+const _Float16   a_scale   = a_scale_row[0];                          // slot 0 only
+...
+const _Float16 a_sum = a_sum_row[mi * k_subblks_per_superblk + ksi];   // per row
+```
+
+So `a_subblk[mi * 32 + ...]` and `a_sum_row[mi * 8 + ksi]` are per row while both scales are
+group-level. The asm's `0(t6)` / `64(t2)` are not an oversight; they are the layout. That reframes
+§60.4 step 1 from "which offset to load" to "define a second layout and a second kernel", and it
+also explains why the dense path is bit-exact with the same 4-row machinery: dense ops were only
+ever exercised with a shared per-group scale.
+
+It follows that per-row MoE `m4` has to be a new pair (reference + asm) whose fp16 accumulation
+order reproduces `m1`'s per-row arithmetic, and that the two existing `m1`-and-`m4` conventions
+cannot be unified by a call-site change. The 2.6x is available; this is the actual price.
