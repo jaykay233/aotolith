@@ -5301,3 +5301,64 @@ Caveat recorded deliberately: total decode time on this board swings 320-523 ms 
 identical work (see §42 on drift), while `pread_wall` and `par` stay within 1%. Only adjacent,
 repeated A/B comparisons carry meaning here; the thread-count sweep above is the example of a
 column that must not be read as an effect.
+
+## 64. Decode wants four compute threads, not eight: the pool is oversubscribed
+
+The barrier number in §62 pointed at load imbalance, but the bigger effect turned out to be one
+level up: the compute and io thread pools are counted separately and both run on the same eight
+A100 harts that `cpu_mask=ff00` binds, so `-t 8` with `LLAMA_MOE_IO_THREADS=6` puts fourteen
+runnable threads on eight harts.
+
+Three interleaved rounds, window 32, bank 768, identical prompt and `-n 16`:
+
+| round | `-t 8` | `-t 4` | `-t 6` |
+|---|---|---|---|
+| 1 | 316.83 | 260.30 | 264.55 |
+| 2 | 367.29 | 257.81 | 265.96 |
+| 3 | 359.35 | 258.85 | 273.81 |
+| **mean** | **347.8** | **259.0** | **268.1** |
+
+No arm overlaps another across rounds, so this is an effect and not the drift that §42 warns
+about. `-t 4` is 3.86 tok/s against `-t 8`'s 2.87, a 26% gain from removing contention rather
+than adding work.
+
+Then the same treatment for the io pool at `-t 4`:
+
+| round | io=2 | io=4 | io=6 |
+|---|---|---|---|
+| 1 | 312.42 | 254.63 | 257.71 |
+| 2 | 309.41 | 254.58 | 258.07 |
+| 3 | 305.29 | 256.67 | 266.72 |
+| **mean** | **309.0** | **255.3** | **260.8** |
+
+io=2 is clearly starved (309 ms) while io=4 and io=6 are within 2%, so four io threads are enough
+once compute is down to four. The best decode configuration measured so far is therefore
+
+```
+-t 4  LLAMA_MOE_IO_THREADS=4  --moe-slot-bank 768  LLAMA_MOE_DECODE_WINDOW=32
+```
+
+at **255.3 ms/token = 3.92 tok/s**, and the anchor at that configuration is
+`538a01ea67932df3700293ec90255be0`, unchanged. Thread count was the one knob in this whole
+investigation that could plausibly have moved the reference stream, so this was checked rather
+than assumed.
+
+### 64.1 What decode looks like now
+
+| configuration | ms/token | tok/s |
+|---|---|---|
+| bank 384, no window, t=8 (the §62 profile config) | 471.7 | 2.12 |
+| bank 768, window 32, t=8 | 347.8 | 2.87 |
+| bank 768, window 32, t=4, io=4 | **255.3** | **3.92** |
+
+So decode has moved 2.12 → 3.92 tok/s, a 1.85x, from two knobs that cost nothing numerically: the
+decode window (residency) and the thread split (contention). Against the 20 tok/s target that
+still leaves a factor of 5.1, and the remaining budget is compute and install, not scheduling:
+
+- the install is 5.0 GB/s against 20.4 GB/s of DRAM, and thread count provably does not move it
+  (§62), so it needs a different issue strategy, not more workers;
+- barrier time is thread 0 waiting for the slowest worker, so the 1.50x imbalance (§62) is still
+  on the table and 1.5x is most of the way to the remaining gap;
+- `MUL_MAT` is already at DRAM speed and cannot be improved without reading fewer bytes.
+
+Reproducing the win needs no code: it is two flags. Reproducing the remaining 5.1x does.
