@@ -5938,3 +5938,40 @@ forward transform's `>> 4` needs to be undone, so on `uint8` it evaluates to 0 a
 are lost. The forward transform itself is correct - `make_block_q4_0x32` in `repack.cpp` does
 `((in[i].qs[j*2] & 0xF0) >> 4) | (in[i].qs[j*2+1] & 0xF0)` and the script matches it. Only the
 self-check is wrong, and the on-disk layout was never in doubt.
+
+## 73. Anchor re-verification after §72, and the current prefill baseline
+
+All three anchors reproduce exactly on the repaired tree:
+
+```
+standard -p "The capital of France is" -n 60        538a01ea67932df3700293ec90255be0
+masked 435w, /tmp/p512.txt, -ub 1024 -n 32          9df75ffe92613a3f028587a53f6e69da
+10k, /tmp/p10k.txt, -ub 10240 -n 32                 35abb48ddafd70f4e11bf3b063dbd7ba
+```
+
+The first 10k run of this session looked like a 1.94x regression (575 s against the 296.27 s
+recorded in §57.4) and it was not: it ran at `-t 4`. Measured against the identical tree, same
+prompt, same output bits:
+
+| threads | 2k prompt wall |
+|---|---|
+| `-t 4` | 131.29 s |
+| `-t 8` | 92.10 s |
+
+Same md5 `d509829e215cb11b81dd6fa3dc26c4eb` at both thread counts, so this is scheduling only. The
+recorded prefill numbers were all taken at `-t 8`; `-t 4` costs 1.43x and must not be compared with
+them.
+
+**Current baseline, `-t 8`, bank 768, ub 10240:** 10k prefill **387.62 s**, i.e. 10248 tokens over
+the wall = **26.4 tok/s**.
+
+That is 1.31x slower than the 296.27 s in §57.4 for the same prompt and the same bit-exact output,
+with the CPUs pinned at 1.80 GHz by the `userspace` governor and package temperatures at 50-54 C, so
+it is not throttling. It is the drift already flagged in §63, and it is larger than most of the wins
+recorded after it. Two consequences:
+
+- the "28.07 tok/s" figure in the objective is 10272 tokens over the wall, not 10240 over the
+  prefill time; the same convention puts the recorded best at 34.7 tok/s and today at 26.4;
+- only adjacent A/B on the current boot is comparable. The §71 floor table is built from *ratios*
+  inside one profile (op shares of a single 296.27 s run), so it survives the drift; the absolute
+  seconds in it do not.
