@@ -5020,3 +5020,74 @@ does run m4 today. The part that does not is `MUL_MAT_ID`: 8.569 TMAC at the m1 
 own overhead), and at 47 x 8 = 376 GMAC/s it is 23 s. **The row count is worth 42-45 s on
 `MUL_MAT_ID` alone**, which is why §59.4 is the next work item rather than one more tuning
 pass. It does not reach 200 tok/s on its own: 296.3 - 43 is 253 s, 33.6 tok/s.
+
+## 60. A per-row-scale four-row packer, proven byte-identical to four single-row packs
+
+§59.4 specified three changes. The first two are in the packer and they are done and verified;
+this section records the proof and argues why the third was split off.
+
+### 60.1 The change
+
+`quantize_a_4row_i8_hp_perrow` (`scripts/hp_4row_perrow.py`) is a new packer that differs from
+`quantize_a_4row_i8_hp` in exactly the two places §59.3 named, and in nothing else:
+
+| | shared-scale (existing) | per-row (new) |
+|---|---|---|
+| K32 subblock scale | `max(|a0|,|a1|,|a2|,|a3|)/127` | `max(|a_r|)/127` per row |
+| subblock scale slot | writes `[0]` only | writes `[r]` for r in 0..3 |
+| superblock scale | one mean of 8 subblock scales | per-row mean, into tail slot `[r]` |
+
+Everything downstream of those - `rep_scale_a`, the `vfncvt` to int8, the `a_sum` formula
+`(fp16)(-sum) * (fp16)8`, the payload store - is character-for-character the single-row code.
+
+The existing shared-scale packer is **not** modified, so the dense `MUL_MAT` path keeps the
+numerics the reference stream was produced with. This matters: changing that packer would have
+moved the anchors for a path that has nothing to do with MoE.
+
+### 60.2 The proof
+
+`SPACEMIT_HP_4ROW_CHECK=1` packs four synthetic rows (`sin(i*0.37) * (1 + 0.25*row)`, so each
+row has a different max and a shared scale cannot pass) through both packers - the new
+four-row one and four separate `quantize_a_row_i8_hp` calls - over three K256 superblocks, and
+compares every field:
+
+```
+[hp-4row] perrow check: scales_bad=0 payload_bad=0 asum_bad=0 avg_bad=0 (OK)
+```
+
+That is 3 superblocks x 4 rows x 8 subblocks of subblock scales, 96 payloads of 32 bytes, 96
+`a_sum` values and 12 superblock scales, all identical. The first run of this check reported
+`asum_bad=72`, which was the check's own offset arithmetic - a row's `a_sum` stride is 8 fp16 =
+16 bytes, and the comparison used 8 - not the packer; with the offset corrected all four
+counters are zero.
+
+The check runs from the kernel entry rather than a static initialiser for the reason
+`hp_bench.py` documents: the SpacemiT dot instructions are only legal on the cores this backend
+binds, and a static initialiser runs elsewhere.
+
+### 60.3 The change is inert, confirmed
+
+New functions plus an env-gated hook, so the model must produce the same tokens:
+
+```
+538a01ea67932df3700293ec90255be0   standard prompt, -n 60
+```
+
+### 60.4 What is left
+
+The packer alone buys nothing, because MoE currently calls the kernel with `count_m = 1` and
+therefore never reads the four-row layout. The remaining work is the third change §59.4 named
+plus the call site:
+
+1. `hp_m4` must read the scale for row `r` from slot `r` instead of slot 0. Unverified so far:
+   the packer now writes four distinct values, but nothing has yet read them back.
+2. `forward_mul_mat_id`'s prefill path (`ime.cpp:874`, `:921`) must gather four rows of one
+   expert, call with `count_m = 4` into a contiguous scratch C, and scatter four rows out,
+   because the destination rows for consecutive tokens sit `nb2` apart and cannot be written
+   with a single `ldc` stride.
+
+Only when both land does the 2.6x apply, and only then does the anchor test become meaningful:
+the expected outcome is that it *still* holds, because each row's arithmetic is unchanged.
+
+Patch regenerated from the board tree: 18 files, 1988 lines (was 16 files - `ime2_kernels.cpp`
+and `rvv_kernels.h` are newly touched).
