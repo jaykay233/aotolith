@@ -1812,7 +1812,7 @@ index f896b83..2ee3755 100644
  
  std::string llama_model::arch_name() const {
 diff --git a/src/llama-moe-slot.cpp b/src/llama-moe-slot.cpp
-index 28c7666..32f6920 100644
+index 28c7666..9b8b7cc 100644
 --- a/src/llama-moe-slot.cpp
 +++ b/src/llama-moe-slot.cpp
 @@ -568,6 +568,11 @@ struct llama_moe_slot_runtime::impl {
@@ -1827,7 +1827,19 @@ index 28c7666..32f6920 100644
      // 整个进程的完整 I/O 计量（主路径 + 预读），见 readv_span。
      std::atomic<uint64_t> io_bytes_all{0};
      std::atomic<uint64_t> io_calls_all{0};
-@@ -1219,6 +1224,24 @@ struct llama_moe_slot_runtime::impl {
+@@ -603,6 +608,11 @@ struct llama_moe_slot_runtime::impl {
+     uint64_t miss_pos_steps = 0;
+     uint64_t miss_per_layer_steps = 0;
+     int64_t last_process_ns = 0;
++    // MOE_SUBTIMERS_BEGIN
++    int64_t last_readids  = 0;
++    int64_t last_install  = 0;
++    int64_t last_writeids = 0;
++    // MOE_SUBTIMERS_END
+     uint64_t last_flush_idx = 0;
+     // 预读诊断字段的增量基线，见 flush_ubatch。
+     uint64_t last_arm_skipped = 0;
+@@ -1219,6 +1229,24 @@ struct llama_moe_slot_runtime::impl {
                  cur.n_tokens <= 1 ? n_decode_step : n_prefill_ubatch);
          }
          lookahead.report();
@@ -1852,7 +1864,7 @@ index 28c7666..32f6920 100644
          if (miss_pos_steps > 0) {
              std::string s;
              for (int i = 0; i < 16; ++i) {
-@@ -1348,9 +1371,14 @@ struct llama_moe_slot_runtime::impl {
+@@ -1348,9 +1376,14 @@ struct llama_moe_slot_runtime::impl {
  #ifndef _WIN32
          std::lock_guard<std::mutex> lock(fd_mutex);
          for (const auto & kv : fds) {
@@ -1867,7 +1879,7 @@ index 28c7666..32f6920 100644
          }
  #endif
          // 只在每个方向各打一次，避免长会话刷屏。
-@@ -1372,9 +1400,11 @@ struct llama_moe_slot_runtime::impl {
+@@ -1372,9 +1405,11 @@ struct llama_moe_slot_runtime::impl {
          const int fd = _open(path.c_str(), _O_RDONLY | _O_BINARY);
  #else
          const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -1879,7 +1891,7 @@ index 28c7666..32f6920 100644
  #endif
          if (fd < 0) {
              throw std::runtime_error(format("failed to open MoE experts file '%s': %s", path.c_str(), std::strerror(errno)));
-@@ -1693,21 +1723,22 @@ struct llama_moe_slot_runtime::impl {
+@@ -1693,21 +1728,22 @@ struct llama_moe_slot_runtime::impl {
          // 单线程还有个副作用：pending 是按 expert id 升序构建的，而 experts 是
          // expert-major（offset = base + expert * stride），所以单线程等于**严格
          // 顺序读文件**，可能接近顺序读速率（实测比 4 线程的随机交织快）。
@@ -1909,7 +1921,43 @@ index 28c7666..32f6920 100644
                          read_one(i);
                      }
                  });
-@@ -2419,6 +2450,20 @@ void llama_moe_slot_runtime::process(
+@@ -1776,6 +1812,17 @@ struct llama_moe_slot_runtime::impl {
+         const uint64_t pred_read_now = lookahead.n_pred_read.load(std::memory_order_relaxed);
+         const uint64_t pf_hits_now = lookahead.n_hits.load(std::memory_order_relaxed);
+         const uint64_t pf_pub_now  = lookahead.n_pred_published.load(std::memory_order_relaxed);
++        // MOE_SUBTIMERS_BEGIN
++        const int64_t readids_now  = readids_ns.load(std::memory_order_relaxed);
++        const int64_t install_now  = install_ns.load(std::memory_order_relaxed);
++        const int64_t writeids_now = writeids_ns.load(std::memory_order_relaxed);
++        const int64_t readids_delta  = readids_now  - last_readids;
++        const int64_t install_delta  = install_now  - last_install;
++        const int64_t writeids_delta = writeids_now - last_writeids;
++        last_readids  = readids_now;
++        last_install  = install_now;
++        last_writeids = writeids_now;
++        // MOE_SUBTIMERS_END
+         const uint64_t all_delta = all_now - last_io_bytes;
+         const uint64_t calls_delta = calls_now - last_io_calls;
+         const int64_t proc_delta = proc_now - last_process_ns;
+@@ -1807,6 +1854,7 @@ struct llama_moe_slot_runtime::impl {
+         moe_log("%s #%llu tok=%d used=%d layers=%d unique/l=%.0f miss=%d hit=%d pack=%d/%d nth=%d "
+                 "pread_wall=%.0fms pread_sum=%.0fms bytes=%.0fMiB par=%.2f io=%.0fMiB/s "
+                 "readall=%.0fMiB calls=%llu realio=%.0fMiB/s span=%llu pmgmt=%.1fms "
++                "rids=%.1fms inst=%.1fms wids=%.1fms "
+                 "pfskip=%llu pfwait=%llu/%.1fms pfread=%llu pfpub=%llu pfhit=%llu pfpredict=%llu pevsave=%llu pevforced=%llu pfcached=%llu usedpf=%llu "
+                 "runs=%d avg_run=%.1f max_run=%d zerocopy=%.0f%%",
+             kind,
+@@ -1831,6 +1879,9 @@ struct llama_moe_slot_runtime::impl {
+             wall_s > 0.0 ? (double) all_delta / (1024.0 * 1024.0) / wall_s : 0.0,
+             (unsigned long long) span,
+             ms_of(proc_delta),
++            ms_of(readids_delta),
++            ms_of(install_delta),
++            ms_of(writeids_delta),
+             (unsigned long long) arm_skip_delta,
+             (unsigned long long) wait_delta,
+             ms_of(wait_ns_delta),
+@@ -2419,6 +2470,20 @@ void llama_moe_slot_runtime::process(
          requested[experts[i]] = 1;
      }
  
@@ -1930,7 +1978,7 @@ index 28c7666..32f6920 100644
      if (pimpl->lookahead.enabled && !decode) {
          pimpl->lookahead.reset();
      }
-@@ -2586,6 +2631,13 @@ void llama_moe_slot_runtime::process(
+@@ -2586,6 +2651,13 @@ void llama_moe_slot_runtime::process(
      }
      pimpl->unique_sum.fetch_add(n_unique, std::memory_order_relaxed);
  
