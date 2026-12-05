@@ -33,7 +33,7 @@ const bool g_fa2_on = [] {
     const char * s = getenv("GGML_FA_SECTIONS2");
     return s != nullptr && atoi(s) != 0;
 }();
-unsigned long long g_fa2_ns[10] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+unsigned long long g_fa2_ns[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 unsigned long long g_fa2_tiles = 0;
 unsigned long long g_fa2_rescales = 0;
 inline unsigned long long fa2_now() {
@@ -48,8 +48,9 @@ inline void fa2_add(int slot, unsigned long long t0) {
 }
 // Printed once at exit, so the numbers cover the whole run rather than one layer.
 void fa2_report() {
-    static const char * names[10] = { "mask", "kpack", "qk", "post", "softmax",
-                                      "vpack", "pv", "sm_max", "sm_rescale", "sm_exp" };
+    static const char * names[12] = { "mask", "kpack", "qk", "post", "softmax",
+                                      "vpack", "pv", "sm_max", "sm_rescale", "sm_exp",
+                                      "vstack_gather", "skip_zero" };
     unsigned long long tot = 0;
     for (int i = 0; i < 7; i++) { tot += g_fa2_ns[i]; }
     fprintf(stderr, "FA2 kv_tiles=%llu rescales=%llu total_thread_ns=%llu\n",
@@ -63,6 +64,12 @@ void fa2_report() {
         fprintf(stderr, "    FA2 %-8s %8.3f s %5.1f%% of softmax\n", names[i],
                 g_fa2_ns[i] / 1e9,
                 100.0 * (double) g_fa2_ns[i] / (double) (sm ? sm : 1));
+    }
+    unsigned long long vp = g_fa2_ns[10] + g_fa2_ns[11];
+    for (int i = 10; i < 12; i++) {
+        fprintf(stderr, "    FA2 %-8s %8.3f s %5.1f%% of vpack\n", names[i],
+                g_fa2_ns[i] / 1e9,
+                100.0 * (double) g_fa2_ns[i] / (double) (vp ? vp : 1));
     }
     fflush(stderr);
 }
@@ -129,6 +136,20 @@ STEPS = [
                 fa2_t = fa2_now();
                 simd_gemm_lda(VKQ32, KQt, QK_COLS, V32, Q_TILE_SZ, KV_TILE_SZ, DV);
                 fa2_add(6, fa2_t);"""),
+    # split vpack into the V gather and the skip-zeroing that trails it
+    ("""                for (int tq = 0; tq < Q_TILE_SZ; tq++) {
+                    if (skip[tq]) {
+                        memset(KQt + tq * QK_COLS, 0, KV_TILE_SZ * sizeof(float));
+                    }
+                }""",
+     """                fa2_add(10, fa2_t);
+                fa2_t = fa2_now();
+                for (int tq = 0; tq < Q_TILE_SZ; tq++) {
+                    if (skip[tq]) {
+                        memset(KQt + tq * QK_COLS, 0, KV_TILE_SZ * sizeof(float));
+                    }
+                }
+                fa2_add(11, fa2_t);"""),
     # sub-timers inside the softmax row loop: max / rescale / exp-sum
     ("""                    float tile_max;
                     ggml_vec_max_f32(KV_TILE_SZ, &tile_max, kq_row);

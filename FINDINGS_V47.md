@@ -4538,3 +4538,110 @@ matches the arithmetic once that overhead is removed.
 
 Cumulative on this session's two accepted changes: 317.64 -> 297.19 s, **26.79 -> 28.64
 tok/s**, `FLASH_ATTN_EXT` 79.24 -> 66.45 s.
+
+## 55. Decode residency: the slot bank never hits, and the window is the reason
+
+Section 27 established that the expert read is at the device ceiling for prefill. Decode is a
+different question, because a single token re-reads the same routing set every step and should
+be served from residency instead of from storage. The instrumentation says it is not.
+
+### 55.1 The measurement that opened this
+
+Plain `llama-completion`, `-n 8`, `--moe-slot-bank 384`:
+
+```
+[moe-ssd] decode #2 tok=1 used=8 layers=40 unique/l=8 miss=320 hit=0 pack=40/40 nth=6
+          pread_wall=137ms pread_sum=248ms bytes=540MiB par=1.81 io=3939MiB/s
+          readall=540MiB calls=320 realio=3939MiB/s span=1 pmgmt=140.9ms zerocopy=98%
+[moe-ssd] total[decode]: miss=5052 bytes=8525.2 MiB pread=6312ms
+eval time = 2397.08 ms / 7 runs (342.44 ms per token, 2.92 tokens per second)
+```
+
+`miss=320` is exactly `40 layers x 8 experts` and `hit=0` on every step from `#2` to `#8`.
+A bank that holds 384 slots per layer cannot miss every access for a working set of 8 experts
+per layer. Two readings were possible: capacity, or the bank is not engaged.
+
+The capacity reading is wrong. `--moe-slot-bank` is documented as **per layer**, so 384 slots
+per layer is 15 360 slots in total against 320 needed per token. It is the second reading.
+
+### 55.2 Why it misses: the window is a separate switch and it defaults off
+
+`llama_model::moe_decode_window()` reads `LLAMA_MOE_DECODE_WINDOW` and returns `0` - off -
+when the variable is unset. Only the `auto` branch derives a window from the bank, and it
+divides the total by the layer count:
+
+```
+want = params.moe_slot_bank / n_moe;      // 384 / 40 = 9
+lo   = max(1, hparams.n_expert_used);     // 8
+```
+
+So the derived window is 9 against a per-token demand of 8. That leaves one slot of slack per
+layer for anything to survive to the next token, and one slot is not a working set. The bank
+was therefore allocating near-exactly one token's routing set and evicting it before the next
+token could reuse it, which is why every access is a miss.
+
+### 55.3 Sweep: window and bank together
+
+Bank sized as `40 x window` so the residency matches the window. Adjacent runs, `-n 32`:
+
+| config | window | bank | ms/token | tok/s | misses in run |
+|---|---|---|---|---|---|
+| control | off | 384 | 416.75 | 2.40 | 12 732 |
+| win16 | 16 | 640 | **356.18** | **2.81** | 7 731 |
+| win32 | 32 | 1280 | 387.52 | 2.58 | 6 545 |
+| win64 | 64 | 2560 | did not complete | - | - |
+
+The window does engage residency: at step 32 the `win16` run reports `miss=231 hit=89` and
+`win32` reports `miss=201 hit=119`, against a flat `hit=0` for the control. Misses fall from
+12 732 to 6 545, a 49% reduction.
+
+Time does not follow the misses. `win32` halves the misses relative to the control and lands
+slower than `win16`, which only cuts them by 39%. The slot-management side (`pmgmt`, and the
+`pevsave` counter at 4599 and 2773 for the two windowed runs) grows with the window and eats
+most of what the saved reads would have bought. This is the same shape as section 27.6's
+finding that MoE scheduling changes trade a saved read for a paid bookkeeping cost.
+
+`win64` at a 4.3 GiB bank did not finish inside the 300 s cap.
+
+### 55.4 Interleaved A/B, and the honest size of the effect
+
+`-n 64`, two interleaved rounds, `--moe-slot-bank 640`:
+
+| round | off | window 16 |
+|---|---|---|
+| 1 | 370.40 ms/tok (2.70 tok/s) | 377.30 ms/tok (2.65 tok/s) |
+| 2 | 502.36 ms/tok (1.99 tok/s) | 364.81 ms/tok (2.74 tok/s) |
+| mean | 436 ms (2.35 tok/s) | **371 ms (2.72 tok/s)** |
+
+Round 1 puts the two within noise of each other; round 2 has the control at 502 ms, which is
+the drift this file has already recorded in section 41.5. The defensible claim is narrower than
+the mean suggests: **window 16 holds 365-377 ms per token while the control ranges 370-502 ms**,
+so the value is stability as much as throughput, and it is a 5-15% effect rather than a step.
+
+### 55.5 Precision
+
+The window changes residency only, so it must not move a reference stream. Checked:
+
+```
+window off : 538a01ea67932df3700293ec90255be0   standard, -n 60
+window 16  : 538a01ea67932df3700293ec90255be0
+window 32  : 538a01ea67932df3700293ec90255be0
+window off : 9df75ffe92613a3f028587a53f6e69da   435-word masked, -ub 1024 -n 32
+window 16  : 9df75ffe92613a3f028587a53f6e69da
+```
+
+An early run of this check returned `e6292604bd99af8bc0877445986a47a9` and looked like a
+precision failure. It was the harness: `-no-cnv` was omitted, which changes the output
+formatting that is hashed. With the reference command verbatim, all five hashes hold.
+
+### 55.6 What this does and does not buy
+
+Decode at `B=1` was 2.40-2.92 tok/s before this and is 2.65-2.81 tok/s with the window. Per
+token the model still reads 540 MiB (8 experts x 40 layers x 1.69 MB), and 140 ms of a 342 ms
+step is installing that set. The 20 tok/s target needs a 50 ms step, so residency cannot be
+the mechanism that gets there; even a perfect hit rate only removes the 140 ms and lands near
+5 tok/s, which is the figure section 30 already recorded for the windowed configuration.
+
+The limitation is structural: 8-of-N routing churns the set between adjacent tokens, so an
+infinite window still misses on the part that is new. Residency can recover the overlap; it
+cannot remove the reads.
