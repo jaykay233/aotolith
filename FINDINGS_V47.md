@@ -4645,3 +4645,65 @@ the mechanism that gets there; even a perfect hit rate only removes the 140 ms a
 The limitation is structural: 8-of-N routing churns the set between adjacent tokens, so an
 infinite window still misses on the part that is new. Residency can recover the overlap; it
 cannot remove the reads.
+
+## 56. Falsified: the attention tile height is not limited by L2 capacity
+
+Section 53.2 paired two KV tiles so QK runs at `N = 128`, which widened the per-thread `KQ`
+and `mask` buffers by 256 KB each. Section 43.3 had chosen `Q_TILE = 512` before that was
+true, and the pairing grew the per-thread working set to a size the old measurement never
+saw. That made the choice worth re-testing rather than assuming.
+
+### 56.1 The working-set arithmetic that motivated the test
+
+Per thread, from `ops.cpp:8673`:
+
+| buffer | floats | bytes |
+|---|---|---|
+| `Q_q` = 512 x 256 | 131 072 | 512 KB |
+| `KQ` = 512 x 128 | 65 536 | 256 KB |
+| `mask` = 512 x 128 | 65 536 | 256 KB |
+| `VKQ32` = 512 x 256 | 131 072 | 512 KB |
+| `V32` = 64 x 256 | 16 384 | 64 KB |
+| `K_f32` = 256 x 128 | 32 768 | 128 KB |
+| total | | **1.69 MB** |
+
+Eight threads hold 13.8 MB against the 4 MB shared L2 on this SoC. `Q_TILE = 256` halves
+every row of that table except `V32` and `K_f32`, for 0.94 MB per thread and 7.7 MB in total.
+
+The prediction was that 256 should win.
+
+### 56.2 The A/B
+
+The two builds differ in exactly one file. `GGML_FA_TILE_Q` is a `#define` in `common.h`, and
+rebuilding flipped only `libggml-cpu.so` (`0e5f7d32...` at 512, `42ae6f90...` at 256); every
+other `.so` in `bin/` was byte-identical, so the comparison is a single-library swap and
+nothing else in the build moved.
+
+Two interleaved rounds, 10k text, `-ub 10240 -n 1`, 8511 tokens:
+
+| round | `Q_TILE=512` | `Q_TILE=256` |
+|---|---|---|
+| 1 | 298.25 s / 28.54 tok/s | 296.87 s / 28.67 tok/s |
+| 2 | 295.76 s / 28.78 tok/s | 296.80 s / 28.68 tok/s |
+| mean | **297.00 s / 28.66** | **296.84 s / 28.68** |
+
+The gap is 0.16 s in 297 s, 0.05%, and it changes sign between rounds. The 512 leg
+reproduced the recorded 297.19 s, so both legs sit on the same calibration point and the
+null result is not a drift artefact.
+
+### 56.3 What this does and does not establish
+
+It removes L2 capacity as the dominant term in the attention tile, which is worth having:
+with section 49.7 having already shown that instruction count is not the bound either, the
+two cheap explanations for the 66 s are both gone. What remains is section 44's per-tile
+`VKQ32` accumulator round trip, and the `N = 128` pairing in section 53.2, which did move
+the number by 11.5%, is the only lever in this area that has paid.
+
+The limit of the evidence is explicit: 256 halves the working set to 7.7 MB, which is still
+1.9x the 4 MB L2. The test therefore shows that a 2x reduction is neutral, not that capacity
+is irrelevant at every size. A tile small enough to fit would be near `Q_TILE = 64`, where
+the K repack redundancy that section 43.2 removed comes back, so the two effects would be
+confounded and the measurement would not attribute either.
+
+`Q_TILE` stays at 512. The 256 build is not adopted and the tree is unchanged; the A/B
+harness is `scripts/ab_fa_qtile.sh`.
