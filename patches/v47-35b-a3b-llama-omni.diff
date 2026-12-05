@@ -1017,21 +1017,6 @@ index 6849dd9..d9fd173 100644
  void ggml_backend_cpu_riscv64_spacemit_set_numa_thread_affinity(int thread_n);
  
  void ggml_backend_cpu_riscv64_spacemit_clear_numa_thread_affinity_threaded(int thread_n);
-diff --git a/ggml/src/ggml-cpu/spacemit/ime2_kernels.cpp b/ggml/src/ggml-cpu/spacemit/ime2_kernels.cpp
-index 0c7a036..5b69680 100644
---- a/ggml/src/ggml-cpu/spacemit/ime2_kernels.cpp
-+++ b/ggml/src/ggml-cpu/spacemit/ime2_kernels.cpp
-@@ -5617,6 +5617,10 @@ size_t gemm_kernel_i8i4_hp(size_t          blk_len,
-                            size_t          count_n,
-                            size_t          k_blks,
-                            size_t          ldc) {
-+    if (getenv("SPACEMIT_HP_4ROW_CHECK") != nullptr) {
-+        spacemit_kernels::rvv::quantize_a_4row_i8_hp_perrow_check();
-+        exit(0);
-+    }
-     if (count_m >= 4) {
- #if 0
-         gemm_kernel_i8i4_hp_mrow_ref<4, 32>(blk_len, quant_a_ptr, quant_b_data, quant_b_zp, c_ptr, count_m, count_n,
 diff --git a/ggml/src/ggml-cpu/spacemit/rvv_kernels.cpp b/ggml/src/ggml-cpu/spacemit/rvv_kernels.cpp
 index d2f8974..6ff2ad0 100644
 --- a/ggml/src/ggml-cpu/spacemit/rvv_kernels.cpp

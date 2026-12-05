@@ -5875,3 +5875,66 @@ attention cannot go there under the precision invariant.
 
 What remains real and reachable is the gap between 28.07 and ~44 tok/s: `MUL_MAT_ID` (42 s) and the
 FA non-GEMM overhead (~30 s). Both are worth doing on their own terms.
+
+## 72. A leftover probe edit produced a full session of garbage output
+
+Every run in this session's early experiments printed nonsense after the prompt
+(`The capital of France isr\ ' Merr,\ emp...`), deterministically and independent of `-t`,
+`--moe-slot-bank`, `--mmap`, `LLAMA_MOE_DECODE_WINDOW` and `LLAMA_MOE_LOOKAHEAD_PREFETCH`. The
+recorded anchors did not reproduce: the standard prompt gave `271af94d`, the masked anchor
+`a4e89b27`.
+
+The investigation that narrowed it, in order, is worth keeping because each step ruled out a whole
+class of causes:
+
+| check | result | rules out |
+|---|---|---|
+| `MiniCPM5-2B-Q8_0` and `-Q3KM` on the same binary | coherent English | the SpacemiT backend, the IME2 kernels, the dense `MUL_MAT` path |
+| fp16 at every 576-byte offset in `layer_000.bin` | 32 finite scales, 0 bad, 8 groups | experts left in raw `q4_0` on disk |
+| fp16 at every 18-byte offset | 2-12 bad per group | that the file is raw `q4_0` |
+| `repack_ime2_experts.py` vs `make_block_q4_0x32` in `repack.cpp` | same nibble arithmetic, same `(b,x,j,i)` order | a wrong permutation between python and C++ |
+| router, 2 tokens, `LLAMA_MOE_EXPERT_HIST` | `used=8 unique=16` - no overlap at all | the MoE path; a router that never reuses an expert between adjacent tokens means the hidden state entering it is already wrong |
+| `git diff` of the board vs `patches/v47-35b-a3b-llama-omni.diff` | **1462 bytes of extra diff** | everything else |
+
+**Root cause.** `gemm_kernel_i8i4_hp_m4` still carried the §70.1 probe edit in both of its paths:
+
+```asm
+-flh            fa2,   2(t6)
++fmul.h         fa2, fa0, %[HP16]
+```
+
+plus a stray `#include <vector>`. That substitution is the one measured in §70.1 to break row 0 by
+3.5x, so the four-row GEMM returned wrong values and every downstream layer inherited them.
+
+It survived two "reverts" for two separate reasons, and both are the kind of thing that repeats:
+
+1. `hp_m4_scale_probe.py --revert` removed the region between its begin/end markers. That region
+   held the injected harness, not the asm substitution, which was applied to the kernel body
+   elsewhere in the file. `revert` printed "reverted" and left the edit in place.
+2. The restore step then ran `git apply --include=... /tmp/pub.diff`. That copy of the patch had been
+   generated from the board while the edit was present, so restoring from it *re-applied* the bug,
+   and `git apply --check --reverse` passed afterwards because the tree and that patch agreed.
+
+**Fix.** `git checkout -- ggml/src/ggml-cpu/spacemit/ime2_kernels.cpp`, rebuild. Both fast anchors
+come back exactly: `538a01ea67932df3700293ec90255be0` and `9df75ffe92613a3f028587a53f6e69da`, with
+the generated text now reading `The capital of France is Paris.`
+
+**What now guards this.**
+
+- `hp_m4_scale_probe.py`'s `revert` restores by exact string replacement for every variant and then
+  asserts that no marker, no hook name and no variant substitution survives. The previous version
+  could not fail.
+- A restore has to be verified by regenerating `git diff` on the board and byte-comparing it to the
+  repo's patch, not by `git apply --check --reverse` against a `/tmp` copy. The check that passed
+  was checking a stale artifact against itself.
+- `patches/v47-35b-a3b-llama-omni.diff` is regenerated from the repaired tree. The only change
+  against the previous revision is that it drops the inert `SPACEMIT_HP_4ROW_CHECK` hook
+  (env-gated, never set) that had been sitting in `gemm_kernel_i8i4_hp`.
+
+**Unrelated script bug found on the way.** `repack_ime2_experts.py --verify-only` reported
+`VERIFY FAILED in gate: 243022 bytes differ` and that number is a false alarm: `inverse_family`
+computes the second qs lane as `((q_lo & 0xF0) << 4) | (q_hi & 0xF0)`, a left shift where the
+forward transform's `>> 4` needs to be undone, so on `uint8` it evaluates to 0 and half the nibbles
+are lost. The forward transform itself is correct - `make_block_q4_0x32` in `repack.cpp` does
+`((in[i].qs[j*2] & 0xF0) >> 4) | (in[i].qs[j*2+1] & 0xF0)` and the script matches it. Only the
+self-check is wrong, and the on-disk layout was never in doubt.

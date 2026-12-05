@@ -174,16 +174,28 @@ def apply(variant):
 
 
 def revert():
+    # Undo BOTH halves of the edit: the inserted probe body and the asm
+    # substitution in hp_m4. Slicing between the markers alone leaves the
+    # substitution in place, which silently changes four rows of every four-row
+    # GEMM - that produced a full session of garbage output once already
+    # (FINDINGS 72). So restore from the markers *and* put the original line back,
+    # then assert the file has no probe residue at all.
     s = open(SRC).read()
-    if MARK_BEGIN not in s and "HP_M4_SCALE_PROBE" not in s:
+    if MARK_BEGIN not in s and "HP_M4_SCALE_PROBE" not in s and "flh            fa2,   2(t6)" not in s:
         print("not applied")
         return
-    i = s.find(MARK_BEGIN)
-    j = s.find(MARK_END)
-    s = s[:i] + s[j + len(MARK_END) + 1:]
+    if MARK_BEGIN in s:
+        i = s.find(MARK_BEGIN)
+        j = s.find(MARK_END)
+        s = s[:i] + s[j + len(MARK_END) + 1:]
     s = s.replace(HOOK_NEW, HOOK_OLD)
     s = s.replace("#include <stdexcept>\n#include <vector>\n#include <atomic>", "#include <stdexcept>", 1)
+    for variant in VARIANTS.values():
+        s = s.replace(variant[1], variant[0])
     open(SRC, "w").write(s)
+    residue = [t for t in (MARK_BEGIN, "HP_M4_SCALE_PROBE", "flh            fa2,   2(t6)")
+               if t in s]
+    assert not residue, "probe residue survived revert: %r" % (residue,)
     print("reverted")
 
 
