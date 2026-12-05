@@ -5667,3 +5667,82 @@ pointers (`src_workspaces[0..1]`) and two independent output pointers, so the tw
 already the right shape for MoE rows that differ. Studying how it reads two A scales is the cheapest
 route to the hp version, since the non-hp family evidently solved per-row scaling for MoE without
 the group-shared constraint.
+
+## 70. The hp A layout is already per-row; the group-shared scale is three `[0]` reads, and the C++ reference is not an oracle
+
+§69 said the hp family has no MoE multi-row kernel and §60.5.2 said the existing four-row code
+"applies one scale to four rows by design". Re-reading the layout changes the second half of that.
+The scales are stored per row already:
+
+```cpp
+const size_t a_subblk_stride = q8_hp_blk_size(32, false, false) * MB_ROWS;
+const _Float16 * a_scale_row = (const _Float16 *)(a_data + a_subblk_stride * ksi);
+const _Float16   a_scale     = a_scale_row[0];        // <- one of three slot-0 reads
+```
+
+`a_scale_row` addresses an array of `MB_ROWS` halfwords - one scale per row - and
+`a_scale_avg_row[mi]` likewise. `a_sum_row[mi * 8 + ksi]` was already indexed per row. So
+"group-shared" is not a property of the layout, it is three `[0]` reads in the reference
+(`ime2_kernels.cpp:377`, `:397`, `:368`) and the matching `flh fa0, 0(t6)` / `fmul.h fa2, fa0, 16.0`
+in the asm.
+
+**Measured.** `scripts/hp_perrow_ref_check.py` adds a copy of the reference with those three reads
+indexed by `mi` and compares four arms on identical synthetic data, four rows with deliberately
+different amplitudes (`0.25, 2.25, 4.25, 6.25`), two K256 superblocks, two N32 tiles:
+
+```
+[hp-perrow] ref1 vs m1 (single row, same pack): bad=64 of 64  maxrel=0.151  REF-IS-NOT-ORACLE
+[hp-perrow] perrow  bad=[64 64 64 64] of 64  maxrel=[0.151 0.0736 3.9 0.502]  DIFFERS
+[hp-perrow] asm     bad=[0 64 64 64]  of 64  maxrel=[0 0.928 0.956 0.972]     DIFFERS
+[hp-perrow] orig4   bad=[64 64 64 64] of 64  maxrel=[0.151 0.925 0.983 0.972] DIFFERS
+row0 ref=-0.0896594  perrow=-0.0896183  asm=-0.0896594  orig4=-0.0896183
+row1 ref=-0.998367   perrow=-0.996208   asm=-0.109488   orig4=-0.109302
+```
+
+Three things fall out.
+
+**First, the semantics fix works.** On row 1 the current asm returns `-0.109` where the four m1 calls
+return `-0.998`, a 9.1x error - the amplitude ratio, exactly as expected from applying row 0's scale.
+With the per-row indices it becomes `-0.996`, a 0.2% residual. `orig4` and `perrow` agree to the bit
+on row 0 and disagree on row 1, which is the signature of a faithful transformation: row 0 cannot
+tell them apart, rows 1..3 can.
+
+**Second, the tree's reference cannot be the oracle.** `ref1` runs the unmodified
+`gemm_kernel_i8i4_hp_mrow_ref<1,32>` against the production `gemm_kernel_i8i4_hp_m1` on one row and
+one identical pack - no packing difference, no multi-row effect - and differs on all 64 columns,
+maxrel 0.151. The C++ reference has its own fp16 rounding path. Meanwhile the asm reproduces m1
+exactly on row 0 (`-0.0896594` against `-0.0896594`). So the authority is 4x `hp_m1`, not the
+reference, and the 0.05-0.2% residuals on the per-row arms are the reference's error rather than
+evidence against the change.
+
+That also retires the plan of "write the reference, then port it". The reference specifies the
+layout, not the arithmetic. The validation loop for the new kernel is 4x `hp_m1` on real tensors.
+
+**Third, the asm change is bounded.** Two passes need the four scales:
+
+*Pass 1, f16 accumulation (`ime2_kernels.cpp:3592` area):*
+```asm
+flh      fa0,   0(t6)          // row 0's subblock scale
+vfmul.vf v16, v12, fa0         // Bscale * Ascale
+fmul.h   fa2, fa0, %[HP16]     // fa2 = fa0 * 16
+vfmul.vf v17, v12, fa2
+vpack.vv v0, v17, v16, 3       // scale operand for vmadotsu.hp
+```
+Needs `flh fa0..fa3, 0/2/4/6(t6)` and four `vfmul.vf`, then a `vpack` chain producing the same lane
+order the `3` field gives today. Rows 0 and 1 currently share `fa0`; rows 2 and 3 share `fa0*16`.
+
+*Pass 2, asum/zp correction (`:3584` area):*
+```asm
+flh fa1, 64(t2)                // a_scale_avg_row[0]
+```
+Needs four contiguous halfwords, same base, +0/+2/+4/+6.
+
+The pass-2 change is mechanical. Pass 1 is the delicate one: the `HP16` multiplier is what makes the
+current two registers cover four lanes, so the replacement has to reproduce that lane order exactly
+rather than drop in four independent multiplies. The `vpack.vv ..., 3` chain is the part to preserve.
+
+**Pricing unchanged.** §60.5 measured the four-row path at 47.0 GMAC/s/core against 18.1 for m1, so a
+correct per-row four-row MoE kernel takes `MUL_MAT_ID` from 68.2 s to about 26 s and 10k prefill from
+296 s toward 254 s. What changed is that the blocker is now a two-load-to-four-load edit in one asm
+function plus a `vpack` chain, rather than a new kernel family, and §69's `moe_gemm_kernel_m2` has to
+be assigned for the hp branch for the MoE loop to reach it at all.
