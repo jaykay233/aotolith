@@ -5414,3 +5414,73 @@ what the measurements support:
 3. **`MUL_MAT_ID` at 73 ms.** This is where the four-row kernel is worth 2.6x, and §60.5.2
    established the price: a new reference + asm pair, because the existing layout shares one
    scale across each group of four rows by definition.
+
+## 65. The install is exactly the pread, and the slot bank trades cache hits for device misses
+
+The three sub-timers `readids_ns`, `install_ns` and `writeids_ns` existed in
+`llama-moe-slot.cpp` to locate an accounting anomaly but were never printed, so the only figure
+available was their sum, `pmgmt`. Printing them (`scripts/moe_subtimers.py`) resolves what the
+install path actually spends:
+
+```
+decode #7: pread_wall=129ms bytes=111MiB io=864MiB/s pmgmt=136.4ms rids=0.3ms inst=128.9ms wids=0.1ms
+decode #8: pread_wall=217ms bytes=265MiB io=1219MiB/s pmgmt=220.9ms rids=0.3ms inst=217.4ms wids=0.1ms
+```
+
+`rids` and `wids` are noise; `inst` equals `pread_wall` to within 1%. So the whole install path is
+the file read, with no meaningful bookkeeping overhead. That kills the idea that there is
+per-layer accounting to delete.
+
+**Then the surprising part.** Compare the two profiles per token:
+
+| configuration | bytes read | achieved rate | install time |
+|---|---|---|---|
+| bank 384, no window | 540 MiB | 5.0 GB/s | ~123 ms |
+| bank 768, window 32 | 111 MiB | 0.86 GB/s | ~129 ms |
+
+The window cuts the bytes by 4.9x and the achieved bandwidth by 5.8x, so the install costs the same
+~125 ms either way. The mechanism is that the window's hits are the experts that were **already**
+going to be page-cache hits; the misses it produces are scattered single-expert NVMe reads at
+0.86 GB/s, close to the 1.05 GB/s device ceiling that §31 measured. Residency in the slot bank
+does not add cache, it moves traffic from the page cache to the device.
+
+So the 45% recorded in §63 is not really a window effect. Profiling both configurations with the
+warmup excluded (`--no-warmup`, which the earlier profiles did not use - the startup empty run was
+being divided by the decode step count and inflating whichever op it touched) gives:
+
+| op | no window, t=8 | window 32, t=4 | change |
+|---|---|---|---|
+| (barrier) | 3911.0 | 153.8 | **-96%** |
+| MAP_CUSTOM1 (install) | 2834.2 | 5553.8 total, ~125 ms/token | flat |
+| MUL_MAT_ID | 1680.9 | 781.9 | -53% |
+| MUL_MAT | 2019.4 | 1468.1 | -27% |
+| GATED_DELTA_NET | 451.3 | 675.4 | - |
+
+The install is flat; barrier, `MUL_MAT_ID` and `MUL_MAT` all fall. The win came almost entirely
+from `-t 4`, with the window's contribution being a wash on the install and a real gain on the GEMM
+side because resident experts skip the per-slot quantisation work.
+
+### 65.1 What decode cost now is
+
+Clean per-token budget at the winning configuration (263.94 ms/token, 3.79 tok/s, `--no-warmup`):
+
+| item | per token | share |
+|---|---|---|
+| expert install (= pread) | ~125 ms | 47% |
+| MUL_MAT (dense) | 59 ms | 22% |
+| MUL_MAT_ID (MoE GEMM) | 31 ms | 12% |
+| GATED_DELTA_NET | 27 ms | 10% |
+| CONCAT | 13 ms | 5% |
+| barrier | 6 ms | 2% |
+| everything else | ~3 ms | 1% |
+
+(The shares are from a run whose op total also covers the prompt pass, so treat these as
+proportions within decode rather than an exact sum.)
+
+The install at 0.86 GB/s against a 1.05 GB/s device ceiling has almost no room left. Since the
+bytes come from misses and the miss count is set by the window, and the window is capped at 32 per
+layer by the `kMoeSlotBankRamBaseline = 32` throw in `llama-model.cpp:1252`, the only way to cut
+install traffic further is to raise that cap and accept a smaller page cache. Whether that pays is
+an open question: 96 slots per layer would be 3840 slots = 6.4 GB resident against 16 GB of RAM,
+which is a real trade against the 12.8 GB the page cache currently holds. That is the next
+experiment, and it needs the cap lifted first, so it is a code change rather than a flag.
