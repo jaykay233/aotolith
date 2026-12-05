@@ -4091,3 +4091,115 @@ A third data point already exists in this file and favours 32: the
 they are not selected on this board, and that gate is evaluated inside the same library. So
 the library returns 32 on that path and 128 on the GDN probe's path. Resolving that is what
 the two experiments above are for.
+
+## 51. The vector width is 1024 inside the process, and it does not matter
+
+Section 50.5 left a contradiction open: `__riscv_vlenb()` printed 128 from a probe in the
+GDN op inside `libggml-cpu`, and 32 from a standalone binary built with the flags out of
+`compile_commands.json`, on every CPU. The plan was to print it from inside the GEMM path,
+in the translation unit that matters, on the thread that runs the GEMM.
+
+### 51.1 The measurement
+
+`scripts/vlenb_probe.py` puts three numbers in `simd_gemm`, next to the `KN` the loop is
+about to use:
+
+```
+VLENB_PROBE raw_csrr=128 builtin=128 e32m4=128 e32m8=256 KN=128  M=512 K=256 N=64
+VLENB_PROBE raw_csrr=128 builtin=128 e32m4=128 e32m8=256 KN=128  M=512 K=64  N=256
+```
+
+The raw `csrr vlenb` is inline asm, so no compiler fold is involved, and it agrees with the
+builtin. Inside the process the core reports VLEN = 1024. The same binary shape standalone:
+
+```
+csrr vlenb=0x20 (32 bytes)  csrr 0xc22=32  __riscv_vlenb()=32  m4=32 m8=64
+```
+
+25 consecutive standalone runs, no affinity mask: 25 of 25 report 32. Pinned to each of
+CPUs 0-7: all report 32. `/proc/cpuinfo` lists 16 harts, the shell's
+`Cpus_allowed_list` is `0-7`, and `taskset` to 8-15 is rejected, so the process never
+reaches a different cluster.
+
+So the width is not a property of the hardware as a standalone program sees it. Something
+in the process changes it. The one gate in the tree that reads the same value,
+`ime.cpp:1169`, is `const bool supported_vlen = (__riscv_vlenb() == 128);`, and its kernels
+are named `*_vlen1024_*`. The reading that fits all four observations is that the SpacemiT
+IME2 path brings the core up in its 1024-bit mode, and that the standalone program stays in
+the 256-bit default because it never touches IME. This is recorded as the consistent
+reading, not as a proven mechanism: nothing here instruments the mode register.
+
+### 51.2 Correction to section 49.6
+
+The probe also prints the shapes, which were being assumed:
+
+```
+QK  simd_gemm_nc   M=512  K=256  N=64      DK = 256
+PV  simd_gemm      M=512  K=64   N=256     DV = 256
+```
+
+`DK = DV = 256`, not 128. Section 49.6 said "PV has N = DV = 128". With vlenb = 128 the
+comparison is: PV's N=256 spans two m4 instructions, QK's N=64 fills half of one m4 group
+and needs none of the chunk loop's full iterations. QK retires half the columns per
+instruction, which is the 2:1 ratio against PV at equal MAC count (264.04 s vs 136.63 s) —
+still the right explanation, with the right number behind it.
+
+It also explains a gate that looked odd. `flash_attn_ext_supported_d_vlen1024_vf16` requires
+`vlenb == 128` *and* `d <= 128`, and the specialisation exists in the tree unused. `vlenb`
+is satisfied in-process; `d = 256` is what excludes it.
+
+### 51.3 The falsification
+
+If QK is half-width because it retires 64 of 128 lanes, then running the GEMM at the width
+N actually needs should halve its cost. `scripts/fa_gemm_wide.py` makes that concrete: an m8
+group covers PV's N=256 in one instruction instead of two.
+
+The construction is bit-exact, and not by an argument about rounding. A GEMM has no
+cross-lane operation: every lane holds one independent output element, and its accumulation
+order over `kk` is the sequence of `vfmacc` in the loop. Which register group holds a lane,
+and how many lanes are live, cannot change any value. Only the instruction count changes.
+
+First attempt, RM=7 as in the m4 kernel:
+
+| PV section | m4 baseline | m8 RM=7 |
+|---|---|---|
+| pv | 0.71 s / 3840 tiles | 6.42 s / 5566 tiles |
+
+7 m8 accumulators plus the B group is 56 registers on a 32-register file. The group is
+spilled and the kernel is 9x slower. RM is a property of the group width, so it moved into
+the policy struct: m4 keeps 7 (7+1 groups of 4 = 32 registers, exactly full), m8 takes 2
+(2+1 groups of 8 = 24, leaving 8 for the loop).
+
+Second attempt, RM=2, measured against the baseline at the same command line:
+
+| | m4 baseline | m8 RM=2 |
+|---|---|---|
+| qk | 2.981 s | 3.020 s |
+| pv | 1.569 s | 1.760 s |
+| FA total | 6.306 s | 6.569 s |
+| prompt eval | 28162 ms / 541 tok = 19.21 tok/s | 28175 ms = 19.20 tok/s |
+
+Halving PV's instruction count changed end-to-end prompt eval by 13 ms in 28 s, and the
+section itself got worse. Reverted; the tree is byte-identical to the patch again and the
+standard anchor still gives `538a01ea67932df3700293ec90255be0`.
+
+The conclusion is the useful part: **attention GEMM throughput here is not bound by
+instruction count.** That withdraws the plan in section 49.6 to pair two KV tiles and run QK
+at N=128, which was the same lever applied by a much more invasive route — it would have
+rewritten the KQ stride, the mask packing and the online-softmax offsets inside the tile
+loop to buy nothing.
+
+What the numbers do point at is the B operand. Every ukernel call re-reads all of B, so B
+traffic per tile scales as `M / RM` — that is why dropping RM from 7 to 2 cost 12% even
+after the spills were gone. RM = 7 is already the maximum for m4, because 8 groups of 4 is
+the entire register file. Raising reuse further needs B staged somewhere other than a
+register group, which the tile loop does not currently do.
+
+### 51.4 Where this leaves the accounting
+
+FA is 73.7 s of the 396 s 10k profile. Of that, `qk` 42.8% and `pv` 22.1% are now known to
+sit against a register-file limit rather than a width limit, `softmax` is 16.2%, and the
+remaining 18.9% is mask packing, which was already vectorised in section 34. The next
+largest item in the profile, `MUL_MAT_ID` at 68.2 s, is the one with a measured live
+alternative (the 4-row kernel at 47 vs 18 GMAC/s single-core) that is blocked on precision
+rather than on a bound.
