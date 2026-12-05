@@ -3608,3 +3608,83 @@ separate modifier vectors, rather than one:
 That is a new kernel, not a repack, and it is the only version of four-row batching the
 invariant admits. The 4x reduction in B traffic in §44.1 is still the prize; the m4 kernel
 in the tree simply cannot be reused to collect it.
+
+## 46. A per-row-scale four-row kernel reproduces 131 tokens and not 435
+
+§45 ended with a specification: to batch four MoE rows without moving the anchor the
+kernel has to load four sub-block scales and four scale averages instead of row 0's. That
+kernel now exists, as `gemm_kernel_i8i4_hp_m4_perrow` (`scripts/mmid_hp_m4r.py`), and it
+does not settle the question either. It reproduces the short prompt exactly, so per-row
+scales inside a four-row group are not the obstacle on their own; the long prompt still
+moves, and the in-process comparison built to localise the difference is itself
+unreliable, so the cause is still open.
+
+### 46.1 What the kernel does
+
+It is a transcription of `gemm_kernel_i8i4_hp_mrow_ref` with three edits:
+
+- `a_scale[mi][ksi]` read from each row's own pack instead of `a_scale_row[0]`;
+- `scale_factor[mi]` read from each row's own pack instead of `a_scale_avg_row[0]`;
+- four separate A pointers, so the single-row packs are passed unchanged and no
+  four-row repack is needed at all (which retires the packer from §45.2 for this design).
+
+Everything else copies the reference: fp16 dot accumulation in `output_f16`, the integer
+sum correction accumulated into fp32 `output`, then `output_f16 * scale_factor` folded in
+per K256 block. It is scalar C++, so it is about 22x slower than the m1 assembly
+(0.84 tok/s against 18.4 on the 541-token prompt), which is the intended trade: it is a
+numerical oracle, not a speed change.
+
+### 46.2 Measured
+
+| prompt | tokens | baseline md5 | four-row md5 | |
+| --- | --- | --- | --- | --- |
+| standard | 6 p / 60 g | `538a01ea...` | `538a01ea...` | same |
+| 131 words | 131 p / 32 g | `6fee5aaf...` | `6fee5aaf...` | same |
+| 435 words masked | 541 p / 32 g | `9df75ffe...` | `2913d8f9...` (wrong) | differs |
+
+The 131-word run is the informative one. It forms four-row groups throughout prefill - a
+131-token prompt over 64 experts with top-8 routing puts about 16 rows on each expert, so
+the group loop runs four times per expert - and the greedy stream is still identical. That
+rules out the obvious candidates: the group induction, the four-destination store, and
+"per-row scale blocks batching". The standard prompt alone could not have shown this,
+because six tokens over 64 experts almost never put four rows on one expert, which is why
+it passed even while §45.3's store bug was live. That is worth recording on its own: a
+6-token prompt is not a batching test.
+
+### 46.3 The comparator, and why it is not yet trusted
+
+`scripts/mmid_hp_m4r_verify.py` calls m1 for the same four rows and memcmps the result
+element by element. It reports differences even on the 131-word run, where the end-to-end
+hash is identical, and its first reported line is byte-identical between the 131- and
+435-word runs:
+
+```
+M4R_MISMATCH expert=0 row=0 grp=0 col=1 m4r=0 m1=-3.65188098
+M4R_MISMATCH expert=0 row=0 grp=0 col=3 m4r=0.0391203165 m1=0.234226063
+```
+
+Identical values across two different prompts, and "identical end-to-end while the rows
+disagree", cannot both be true of a correct oracle, so the comparison harness is wrong
+somewhere. The two candidates are the `float ref[4 * 2048]` scratch (32 KB per group on a
+worker stack) and the reuse of `gemm_kernel` with `count_n` taken from the m4 path, since
+m1 stores whole 32-wide N tiles. Neither is proven yet.
+
+The end-to-end hashes are trustworthy because they are the same measurement used for
+every other entry in this file. On that basis the four-row kernel is rejected for the
+435-word anchor and the tree is restored to `patches/v47-35b-a3b-llama-omni.diff`
+byte-identical (14 files, 675 insertions, 56 deletions), with `538a01ea...` and
+`9df75ffe...` both reproducing again after the rebuild.
+
+### 46.4 What this changes about the plan
+
+Two of the three explanations for the §44 shortfall are now gone:
+
+- the four-row layout is not four independent rows, but that only mattered for §45's
+  shared-scale kernel, and per-row scales are available and loadable (§46.1);
+- the group induction and the four-destination store work (§46.2);
+- what remains is a numerical difference that only shows up on long prompts.
+
+Until the comparator is fixed there is no way to tell a genuine fp16 accumulation-order
+difference from a harness artefact, and the next run should be spent fixing the comparator
+rather than on another 11-minute end-to-end hash. A comparator that agrees on the
+131-word prompt - where the hashes agree - is the precondition for trusting it at 435.
