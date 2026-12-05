@@ -5746,3 +5746,70 @@ correct per-row four-row MoE kernel takes `MUL_MAT_ID` from 68.2 s to about 26 s
 296 s toward 254 s. What changed is that the blocker is now a two-load-to-four-load edit in one asm
 function plus a `vpack` chain, rather than a new kernel family, and §69's `moe_gemm_kernel_m2` has to
 be assigned for the hp branch for the MoE loop to reach it at all.
+
+## 70.1 Correction to §70: the second scale register is a shift cofactor, not a row slot
+
+§70 concluded that the group-shared scale was three `[0]` reads and that a per-row reference would
+settle the arithmetic. The second half of that is wrong, and one measurement shows it.
+
+`scripts/hp_m4_scale_probe.py` changes exactly one thing in `gemm_kernel_i8i4_hp_m4` - the line that
+manufactures the second scale, in both the with-zp and no-zp paths:
+
+```asm
+fmul.h   fa2, fa0, %[HP16]        // ships today: row1 scale := row0 scale * 16
+```
+
+replaced by a real read of the next halfword at the A subblock base, `flh fa2, 2(t6)`, which is where
+the per-row packer writes row 1's own scale. Against the 4x `hp_m1` oracle, on the same four rows of
+§70:
+
+```
+[scale-probe] read1 row0 bad=64 of 64  maxrel=414   ref=-0.0896594 got=0.316676
+[scale-probe] read1 row1 bad=64 of 64  maxrel=35.5  ref=-0.998367  got=0.299743
+[scale-probe] read1 row2 bad=64 of 64  maxrel=450   ref=2.00096    got=0.437788
+[scale-probe] read1 row3 bad=64 of 64  maxrel=91.7  ref=2.00525    got=0.426847
+```
+
+**Row 0 breaks too**, and it breaks by a factor of 3.5. Under §70's model row 0 does not depend on
+`fa2` at all - it uses `v16 = v12 * fa0` - so a change to `fa2` should have left row 0 untouched. It
+did not. Therefore `fa2` feeds the **same** lanes as `fa0`, and `*16` is not a borrowed row scale but
+a cofactor that compensates a 4-bit shift inside the scale-operand packing:
+
+```asm
+vfmul.vf v16, v12, fa0        // Bscale * Ascale
+vfmul.vf v17, v12, fa2
+vpack.vv v0, v17, v16, 3      // 8 slots consumed by the 0..7 immediates below
+vmadotsu.hp v18, v3, v4, v0, 0, i4
+vmadotsu.hp v19, v3, v5, v0, 1, i4
+...
+vmadotu.hp  v18, v2, v4, v0, 4, i4
+```
+
+The `0..7` immediates select eight slots of `v0`, four for the `lo4` half and four for the `hi4`
+half - K and N structure, not rows. `16` is `1 << 4`, the nibble width of the q4 payload.
+
+So §70's "three `[0]` reads are the whole of the group-shared behaviour" is retracted. What survives
+from §70 is the part that was measured independently:
+
+- the four-row kernel and the **shared-scale** packer are a consistent pair; `hp_m4` and
+  `mrow_ref` agree, and `mrow_ref` is the specification of that pair;
+- the four-row kernel and the **per-row** packer are not a pair: rows 1..3 come out off by the
+  amplitude ratio, 9.1x in the §70 case;
+- the tree's C++ reference is not a bit-exact oracle for `hp_m1` (0.151% on one row, identical pack),
+  so 4x `hp_m1` is the authority.
+
+**What this leaves for `MUL_MAT_ID`.** Two routes, and they differ in kind rather than in effort:
+
+1. Use the shared-scale packer with the four-row kernel, which is correct for that pair and needs no
+   asm change at all - only the MoE row loop has to group four rows of one expert and call
+   `gemm_kernel` with `count_m = 4` (§69's missing `moe_gemm_kernel_m2` wiring). The cost is that
+   four rows share one subblock scale. Dense `MUL_MAT` already pays exactly this in prefill and the
+   10k anchor holds (§52.4), so it is the same trade, but applying it to MoE changes MoE activations
+   and therefore the anchored token stream until measured.
+2. A four-scale asm. That needs the `v0` slot-to-lane mapping, which the `read1` result above rules
+   out being "one slot per row" and which cannot be inferred from the disassembly of a formatted
+   asm block. This is now a job for the instruction documentation, not for more probing.
+
+Route 1 is the only one with a concrete next step, and its first question is measurable: does a
+shared-scale four-row MoE path hold the three anchors. That is worth answering before writing any
+asm, because if it moves the 10k anchor the whole 2.6x is unavailable regardless of kernel quality.
