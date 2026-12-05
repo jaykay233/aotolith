@@ -5484,3 +5484,57 @@ install traffic further is to raise that cap and accept a smaller page cache. Wh
 an open question: 96 slots per layer would be 3840 slots = 6.4 GB resident against 16 GB of RAM,
 which is a real trade against the 12.8 GB the page cache currently holds. That is the next
 experiment, and it needs the cap lifted first, so it is a code change rather than a flag.
+
+## 66. Falsified: a longer decode window does not cut misses, it saturates at 32
+
+`llama-model.cpp:1252` capped the shared slot bank at 32 slots per layer, which is what held the
+decode window to a four-token horizon against 8 experts per layer. Since §65 showed the install is
+half of decode and its bytes are exactly the misses, the obvious question was whether lifting that
+cap pays. `scripts/moe_bank_cap.py` turns the cap into `LLAMA_MOE_SLOT_BANK_CAP` (default 32, so
+existing behaviour is unchanged) and the window was swept past it:
+
+| round | window | bank | slots resident | ms/token | miss | hit | bytes |
+|---|---|---|---|---|---|---|---|
+| 1 | 32 | 1280 | 2.1 GB | 334.45 | 157 | 163 | 265 MiB |
+| 1 | 64 | 2560 | 4.3 GB | 336.12 | 156 | 164 | 263 MiB |
+| 1 | 96 | 3840 | 6.4 GB | 337.66 | 156 | 164 | 263 MiB |
+| 2 | 32 | 1280 | 2.1 GB | 303.23 | 157 | 163 | 265 MiB |
+| 2 | 64 | 2560 | 4.3 GB | 314.34 | 156 | 164 | 263 MiB |
+| 2 | 96 | 3840 | 6.4 GB | 323.99 | 156 | 164 | 263 MiB |
+
+The miss count is 157 at window 32 and 156 at window 64 and 96 - one expert out of 320. Tripling
+the resident slots buys a single touch and costs 1-7% in time. So the per-layer working set over a
+short horizon saturates at ~32 slots, and the earlier §55 result that 16 -> 32 halved misses was the
+last part of the curve that had anything on it.
+
+This is decisive for decode strategy: **roughly half of all expert touches (157 of 320) are cold on
+every single token, no matter how much RAM the bank is given.** With 256 experts per layer and 8
+used per token, consecutive tokens do not revisit the same experts often enough. Caching cannot fix
+decode on this model; the install's ~125 ms/token is structural.
+
+It also means the `kMoeSlotBankRamBaseline = 32` cap was never the constraint it looked like. The
+lever it was hiding does not exist. The change is kept because the env var makes the question
+cheap to re-ask, but the default stays 32.
+
+## 67. The prefetch half of the lookahead path is wired but never reads
+
+The counters on a window-32 decode step, with the sub-timers from §65 in place:
+
+```
+pmgmt=199.7ms rids=0.3ms inst=198.6ms wids=0.1ms
+pfskip=0 pfwait=0/0.0ms pfread=0 pfpub=0 pfhit=0 pfpredict=0
+pevsave=39 pevforced=0 pfcached=0 usedpf=0
+```
+
+`pevsave=39` means the predictor is working: 39 per-token evictions were avoided by keeping
+predicted experts resident. But `pfread=0` and `pfpub=0` mean no bytes are ever prefetched. The
+code arms the next layer's expert list (`llama-moe-slot.cpp:2668`, `lookahead.arm(layer + 1,
+need_read)`) and the worker never reads.
+
+That gap is the single largest remaining decode lever, because it is what would overlap the install
+with compute. Per token the two are nearly equal - install ~125 ms, everything else ~139 ms - so
+overlapping them turns 264 ms/token into max(125, 139) = 139 ms/token, i.e. 3.79 -> 7.2 tok/s, a
+1.9x, and it is numerically free because prefetching changes no arithmetic. Strictly, cross-layer
+overlap needs the prediction to be right, which is why `pevsave` being nonzero matters: the
+predictor produces usable lists. The read side just has to be switched on and measured for
+`pfhit` before claiming anything.
