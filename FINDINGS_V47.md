@@ -3429,3 +3429,82 @@ both removes this cost and stays bit-exact, and it is not obviously a win.
 Measured, for the record, at `KV_TILE = 128`: `Q_TILE = 256` gives 294.72 s against 296.29 s
 for `Q_TILE = 512`, a 0.5% difference that is smaller than the run-to-run spread and is
 not a reason to change the tile.
+
+## 44. Why `MUL_MAT_ID` sits at 37%: MoE prefill runs one row at a time
+
+The IME2 backend has a four-row kernel, `gemm_kernel_i8i4_hp_m4`, and `gemm_kernel_i8i4_hp`
+dispatches to it whenever `count_m >= 4`. `forward_mul_mat` passes `rows_remaining` and
+advances by the returned row count, so plain `MUL_MAT` uses it. `forward_mul_mat_id` does
+not.
+
+Three conditions put the MoE on the single-row path, and it takes all three:
+
+- **Traits selection.** Expert weights have `ne[0] = 2048`, divisible by 256, so Q4_0
+  resolves to `q4_0_32x256_q8_0` and `INTER_SIZE = 256` at compile time.
+- **`moe_gemm_kernel_m2` is never assigned.** It is set only in the `INTER_SIZE != 256`
+  branch of the Q4_0 case, so for this model it stays a default-constructed
+  `std::function` and both `if (moe_gemm_kernel_m2 != nullptr)` blocks are dead.
+- **TCM is off.** With `SPACEMIT_DISABLE_TCM=1` (adopted earlier for stability) the two
+  staging branches that copy B into TCM and would have used the tiled row loop are both
+  skipped, so control reaches the final fallback:
+
+```cpp
+for (; ir1 < src1_cur_end; ir1++) {
+    auto * src1_col = quant_a_buffer + (i11 * nbw1 + i12 * nbw2);
+    gemm_kernel(b_blk_len, src1_col, src0_cur, b_col_zp,
+                (float *) ((char *) dst->data + (i1 * nb1 + i2 * nb2)) + src0_cur_start,
+                1, src0_cur_end - src0_cur_start, b_k_blks, ne01);
+}
+```
+
+`count_m = 1` on every call. A probe on the row loop and the `m2 != nullptr` test printed
+nothing at all, which located the executed path by elimination: the instrumentation had
+been placed in the staged branches, and none of them run.
+
+### 44.1 The traffic this implies
+
+Each row re-streams the whole B matrix for its expert: `K * C` weights at 4.5 bits, so
+`2048 * 512 / 2 = 524 KB` for gate and up and the same for down. §42's counter gives the
+row count directly:
+
+```
+8.569 TMAC / (2048 * 512 MAC per row) = 8.17e6 rows
+8.17e6 * 524 KB                      = 4.28 TB of B traffic
+4.28 TB / 68.20 s                    = 63 GB/s
+```
+
+63 GB/s is not a DRAM rate - DRAM measures 9 GB/s for eight cores (§27) - and it does not
+need to be: one expert's B is 524 KB, eight threads hold eight of them, and 4.2 MB is
+almost exactly the 4 MB L2. The stream is served from L2 at 63 GB/s, which is why the op
+lands at 37% of the IME2 peak rather than at it.
+
+Batching four rows divides that L2 traffic by four, to 1.07 TB. If the op is L2-bandwidth
+bound, 68.20 s falls towards 17 s, which would take 51 s (16%) off prefill. That is the
+largest single opportunity measured so far, and it is larger than the per-row-scale
+argument in §38.2 implied, because that argument assumed the batching problem was about
+scales when the real cost is the B stream.
+
+### 44.2 What batching four rows requires
+
+The hp format makes per-row scales free: each A row carries its own fp16 sub-block scales
+and fp16 sums, so four rows batched do not have to share anything, and the earlier
+"shared 4-row sub-block scale" failure does not apply.
+
+Two pieces are missing, and neither exists in the tree:
+
+1. **A four-row packer.** `quantize_a_row_i8_hp` writes the single-row layout, 290 B per
+   K256 block (8 x [2 B fp16 scale + 32 B int8] + 16 B sums + 2 B scale average).
+   `gemm_kernel_i8i4_hp_m4` expects the four rows interleaved: per K32 sub-block
+   8 B = four fp16 scales, then 128 B = four int8[32] payloads, 1160 B per K256 block for
+   the group, with a 72 B trailer. The sizes agree (4 x 290 = 1160) but the layouts do not.
+2. **A scatter variant of the store.** `gemm_kernel_i8i4_hp_m4` writes four rows at a
+   constant `ldc` stride from one `c_ptr`. In `MUL_MAT_ID` the four rows of an expert group
+   are different tokens and their destinations are `i1 * nb1 + i2 * nb2` with `i1` the
+   expert id and `i2` the token, so they are not evenly spaced. Either the kernel takes
+   four destination pointers, or it writes a 4 x 32 staging tile in L1 and the caller
+   copies four 128 B rows out.
+
+Bit-exactness is an open question in the accumulation order rather than in the scales: the
+m1 and m4 kernels chunk k differently, and if their sub-block products are summed in a
+different order the low bits move. That is testable against the 435-word anchor, which §43
+established is the sensitive one.
