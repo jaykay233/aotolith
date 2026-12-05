@@ -4899,3 +4899,124 @@ residency; a working next-layer prediction is one of the few things that could r
 because at `M=1` the layer's read is 8 experts, the router is cheap, and the entire step is
 latency-bound. So this experiment closes a prefill hypothesis and leaves a decode one open,
 which is where the remaining decode work in section 55.6 points anyway.
+
+## 59. Correction to §57, and the exact shape of the MoE four-row prize
+
+§57.4 wrote that the MoE GEMM "is not on IME2" and that the lever was "an engine kernel". That
+framing is wrong in a way that matters, because it points the work at the wrong thing. This
+section corrects it against the tree and pins down what the four-row prize costs.
+
+### 59.1 There is no matrix engine here; there are RVV dot kernels
+
+§47.3 established this and §57 was written as if it had not: the TCM staging path that feeds
+the IME2 matrix engine is unavailable on this machine (`/dev/tcm_sync_mem` does not exist, and
+turning the knob off aborts in `ime.cpp:1771`). Every "engine" kernel in this tree is
+`vmadotsu.hp` / `vmadotu.hp` - SpacemiT **RVV dot-product** instructions, not a matrix unit.
+
+So the correct model is one RVV kernel family, `gemm_kernel_i8i4_hp`, with two inner variants:
+
+| variant | rows per call | measured rate | source |
+|---|---|---|---|
+| `hp_m1` | 1 | 18.1 GMAC/s/core | §47.1 |
+| `hp_m4` | 4 | 47.0 GMAC/s/core | §47.2 |
+
+and the dispatcher picks between them on `count_m` alone (`ime2_kernels.cpp:5620`):
+
+```c
+if (count_m >= 4) { gemm_kernel_i8i4_hp_m4(...); return 4; }
+else              { gemm_kernel_i8i4_hp_m1(...); return 1; }
+```
+
+### 59.2 Why MoE gets m1 and dense gets m4
+
+Dense `MUL_MAT` loops with `rows_remaining` and passes a batch (`ime.cpp:423`, `:473`, `:530`),
+so `count_m >= 4` and it lands on `hp_m4`. That is why `MUL_MAT` measures 289 GMAC/s.
+
+`forward_mul_mat_id` passes a literal `1` at both call sites that reach it for prefill
+(`ime.cpp:874` and `:921`):
+
+```c
+gemm_kernel(b_blk_len, quant_a_tile_buffer, src0_cur, b_col_zp,
+            (float *) ((char *) dst->data + (row_mapping_0.i1 * nb1 + row_mapping_0.i2 * nb2))
+                + src0_cur_start,
+            1, src0_cur_end - src0_cur_start, b_k_blks, ne01);
+```
+
+So every token-expert pair is one `hp_m1` call, which is exactly the 125.7 GMAC/s the op
+measures against 18.1 x 8 = 145 GMAC/s of kernel rate. The gap between `MUL_MAT_ID` and
+`MUL_MAT` is not engine-versus-CPU and not MoE-versus-dense: **it is the row count handed to the
+same kernel.**
+
+The decode-shaped fast path is separate and is not the issue: it is gated on
+`valid_act_count_t == n_as` (`ime.cpp:727`), i.e. one row per expert, which prefill never
+satisfies (8511 tokens over 237 experts is about 287 rows each).
+
+### 59.3 Why the four-row kernel cannot simply be reused
+
+`scripts/hp_bench.py` measured `hp_m4` at 47.0 GMAC/s on the same shapes, and §45.4 measured
+what happens when it is wired to MoE: both anchors move (`4b6322cc`, `99c5e90b`).
+
+The packer is why. `quantize_a_4row_i8_hp` (`rvv_kernels.cpp:2100`) computes, per K32 subblock:
+
+```c
+v_max_abs = vfmax(vfmax(|a0|, |a1|), vfmax(|a2|, |a3|));   // max over all four rows
+scale_temp[kk] = max_abs_a / 127;                           // one shared scale
+...
+scale_avg /= subblk_count;
+scale_avg_ptr[0] = (fp16) scale_avg;                        // one tail slot, an average
+```
+
+while `quantize_a_row_i8_hp`, which m1 uses, takes each row's own max for its subblock scale
+and each row's own superblock scale. Three distinct arithmetic differences follow:
+
+1. the per-subblock scale is a max over four rows instead of the row's own max;
+2. the integer payload is divided by that shared scale instead of the row's own;
+3. the superblock scale in the tail is the mean of eight subblock scales instead of the row's
+   own, and only one of the four tail slots is written.
+
+Any one of those alone moves the reference stream, which is what §45.4 saw.
+
+### 59.4 What a bit-exact four-row MoE kernel actually requires
+
+The layout is already capable of it. `hp_m4`'s own K32 subblock comment
+(`ime2_kernels.cpp:3409`, `:3413`) is:
+
+```
+each K32 subblock is 136B:
+    8B   = 4 x fp16 row scales      <- four distinct slots exist
+    128B = 4 x int8[32] row payloads
+trailer 72B:
+    4 rows x fp16[8] a_sum values
+    4 rows x fp16 scale_avg tail    <- four slots exist here too
+```
+
+So the storage has a per-row slot at both places, and the packer fills both with shared values.
+Three changes, all in the packer plus the kernel's scale read, close the gap:
+
+1. `quantize_a_4row_i8_hp`: per-row max per K32 subblock, writing four distinct fp16 scales
+   into the 8 bytes instead of broadcasting one. This makes the payload identical to what
+   `quantize_a_row_i8_hp` produces for each row.
+2. same function: write each row's own superblock scale into its own one of the four tail
+   slots, replacing the single `scale_avg`.
+3. `hp_m4`: read the scale for row `r` from slot `r` rather than broadcasting slot 0.
+
+With those in place the kernel performs, per row, the same instruction sequence on the same
+operand values that `hp_m1` performs alone - four independent accumulator chains sharing the B
+loads. That is a register-scheduling change, not an arithmetic change, so it is bit-exact by
+construction rather than by tolerance, and it does not need §43.2's protection.
+
+The prize stays what §47.2 measured: 18.1 -> 47.0 GMAC/s per core is 2.6x, and on 68.2 s of
+`MUL_MAT_ID` that is **68.2 -> 26 s, 42 s off prefill**, taking 296.3 s to about 254 s and
+28.68 to 33.5 tok/s.
+
+### 59.5 Standing, stated without rounding
+
+Prefill 28.68 tok/s against 200, decode 2.4-2.8 against 20. Everything §44-§56 produced sums to
+396.1 -> 296.3 s. The remaining arithmetic from §57.3 is unchanged and unmoved by this
+correction: the GEMM floor at kernel rate is 20.85 TMAC at 47 GMAC/s per core x 8 cores =
+376 GMAC/s, or 55 s. But that floor already assumes m4 everywhere, and `MUL_MAT` (11.98 TMAC)
+does run m4 today. The part that does not is `MUL_MAT_ID`: 8.569 TMAC at the m1 aggregate
+18.1 x 8 = 145 GMAC/s is 59 s of kernel time (68.2 s measured, the difference being the op's
+own overhead), and at 47 x 8 = 376 GMAC/s it is 23 s. **The row count is worth 42-45 s on
+`MUL_MAT_ID` alone**, which is why §59.4 is the next work item rather than one more tuning
+pass. It does not reach 200 tok/s on its own: 296.3 - 43 is 253 s, 33.6 tok/s.
