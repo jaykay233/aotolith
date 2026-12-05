@@ -3486,9 +3486,10 @@ scales when the real cost is the B stream.
 
 ### 44.2 What batching four rows requires
 
-The hp format makes per-row scales free: each A row carries its own fp16 sub-block scales
-and fp16 sums, so four rows batched do not have to share anything, and the earlier
-"shared 4-row sub-block scale" failure does not apply.
+Correction: §45 shows this paragraph was wrong on the scales. The four-row layout has room
+for four fp16 sub-block scales but the kernel loads only row 0's, so the format is a shared
+quantisation and the batching described here is not bit-exact. What follows is kept as the
+record of what the repack and the store required; the scales requirement is in §45.3.
 
 Two pieces are missing, and neither exists in the tree:
 
@@ -3508,3 +3509,102 @@ Bit-exactness is an open question in the accumulation order rather than in the s
 m1 and m4 kernels chunk k differently, and if their sub-block products are summed in a
 different order the low bits move. That is testable against the 435-word anchor, which §43
 established is the sensitive one.
+
+## 45. The four-row hp kernel is a shared-scale format, so it cannot batch MoE rows
+
+§44.2 assumed the four-row hp layout gives each row its own scales, and that only the
+packer and the store were missing. Both assumptions are wrong. The packer took an hour;
+the kernel turned out to be unusable for this, and the reason is visible in the kernel's
+own reference implementation.
+
+### 45.1 The four-row path is live, and it is what `MUL_MAT` uses
+
+`gemm_kernel_i8i4_hp` dispatches to `_m4` at `count_m >= 4` and to `_m1` below that. A
+counter over both paths during a 512-token prompt (`scripts/hp_m1_m4_probe.py`,
+`MMID_M1M4_DEBUG=1`) gives, per run:
+
+| `count_m` | calls |
+| --- | --- |
+| 1 | 3,456,407 |
+| 2 | 16,845 |
+| 4 | 606,162 |
+| 8 | 602,234 |
+| 12 | 610,579 |
+| 16 | 646,325 |
+| 9, 13 | 20,860 each |
+
+So `_m4` runs about 2.5M times per 541-token prompt, all of it from dense `MUL_MAT`. The
+kernel is not dead code and its output is consistent with the anchors, which means the
+dense path has been running on it all along. This closes the "accumulation order is an
+open question" item in §44.2: the kernel is exercised well enough that its arithmetic is
+whatever the anchors already encode.
+
+### 45.2 The A layout the kernel wants, confirmed byte for byte
+
+`gemm_kernel_i8i4_hp_mrow_ref<MB_ROWS, NB_COLS>` in `ime2_kernels.cpp` is the readable
+reference for the same layout. It fixes the offsets unambiguously:
+
+```c
+a_nrow_block_stride = q8_hp_blk_size(256, true, true) * MB_ROWS;   // 290 * 4 = 1160
+a_subblk_stride     = q8_hp_blk_size(32,  false, false) * MB_ROWS;  //  34 * 4 = 136
+a_scale_row   = a_data + a_subblk_stride * ksi;                     // scales at +0
+a_subblk      = a_scale_row + MB_ROWS * sizeof(_Float16);            // payloads at +8
+a_sum_row     = a_data + a_subblk_stride * 8;                        // sums at +1088
+a_scale_avg_row = a_data + a_nrow_block_stride - 2 * MB_ROWS;        // average at +1152
+```
+
+`hp_m4_pack_rows` (`scripts/mmid_hp_m4.py`) writes exactly those offsets, as a pure
+permutation of 32-byte chunks and scalar fp16 moves out of four single-row packs. No
+value is recomputed, so 4 x 290 = 1160 bytes per K256 block are carried over unchanged.
+
+### 45.3 But the kernel reads only row 0's scales
+
+The next two lines of the same reference are the problem:
+
+```c
+const _Float16 a_scale   = a_scale_row[0];        // one sub-block scale for all MB_ROWS
+const _Float16 scale_factor = a_scale_avg_row[0]; // one scale factor for all MB_ROWS
+```
+
+The assembly agrees. `gemm_kernel_i8i4_hp_m4` loads one sub-block scale,
+`flh fa0, 0(t6)`, and one average, `flh fa1, 64(t2)`, then uses that single `fa1` for all
+four `vfwmacc.vf` accumulators `v28..v31`. The four rows differ only through their integer
+sums `ft1..ft4`, which correct a common quantised payload — the format stores four scales
+and reads one.
+
+So the 1160 B block is not four independent rows. It is one quantisation shared by four
+rows, and the extra scale slots are reserved space the kernel never loads. Batching four
+rows through it normalises them to a common scale, which changes values.
+
+### 45.4 Measured: the anchor moves
+
+With the packer and the four-destination staging store in place behind `MMID_HP_M4=1`:
+
+| run | md5 | expected |
+| --- | --- | --- |
+| standard prompt, `MMID_HP_M4=1` | `4b6322cc160f7d3304201c98f39e1672` | `538a01ea67932df3700293ec90255be0` |
+| 435-word masked, `MMID_HP_M4=1` | `99c5e90b54a7e0b7184a7951546772ec` | `9df75ffe92613a3f028587a53f6e69da` |
+
+Both anchors move, which is what a changed quantisation does, and it is not a packing bug:
+§45.2 pins the layout, and the reference implementation reads the same bytes. Reverted;
+`9df75ffe...` and `538a01ea...` reproduce again, and the working tree is byte-identical to
+`patches/v47-35b-a3b-llama-omni.diff` (14 files, 675 insertions, 56 deletions).
+
+### 45.5 What this costs, and what batching would actually take
+
+The consequence is narrower than "batching is impossible". The dense `MUL_MAT` path is
+free to share a group scale because the anchors were built with it. `MUL_MAT_ID` is not:
+its rows are per-token and per-row scales are what the current token stream contains, so
+sharing a scale there changes the output. The precision invariant pins MoE to per-row.
+
+A bit-exact four-row MoE kernel therefore has to load four sub-block scales and keep four
+separate modifier vectors, rather than one:
+
+- `flh fa0_{0..3}, {0,2,4,6}(t6)` instead of one `flh fa0, 0(t6)`;
+- four `vfmul.vf` products of the B scale vector, one per row, instead of `v16` alone;
+- four dot accumulators per N8 group instead of one shared `v26`;
+- four `a_scale_avg` loads from `1152 + r*2` instead of one `flh fa1, 64(t2)`.
+
+That is a new kernel, not a repack, and it is the only version of four-row batching the
+invariant admits. The 4x reduction in B traffic in §44.1 is still the prize; the m4 kernel
+in the tree simply cannot be reused to collect it.
