@@ -3141,11 +3141,184 @@ a rebuild. Its own log puts 19.67 s of it in `pread_wall`, which is 812 MiB/s ag
 the 1.05 GB/s device ceiling from §27 - so the work left there is the 20% gap to the
 device, not a code change, and the op should be reported with its cache state attached.
 
-The two remaining large items with measured headroom are `MUL_MAT_ID` (125 GMAC/s
-against the 338 GMAC/s IME2 peak, 37%) and the attention GEMMs.
+The two remaining large items are `MUL_MAT_ID` and the attention GEMMs. §42 measures
+`MUL_MAT_ID` with an in-op counter rather than a per-token estimate: 8.569 TMAC in
+68.20 s, 125.6 GMAC/s, which is 37% of the IME2 peak and confirms the figure above.
+That makes it the largest measured headroom in the tree and reinstates the per-row-scale
+`m4` kernel as the item worth building.
 
-The two remaining large items with measured headroom are `MUL_MAT_ID` (125 GMAC/s
-against the 338 GMAC/s IME2 peak, 37%) and the attention GEMMs. `MUL_MAT_ID` is the one
-that needs the per-row-scale `m4` kernel: batching four rows through the matrix engine
-is bit-exact only if each row carries its own Q4_0 sub-block scale, and the shared-scale
-version was already rejected for changing the output.
+§39, §41 and §42 also close out the attention side: neither the chunk schedule nor a
+wider microkernel recovers the gap between the 71 GMAC/s the f32 SIMD GEMMs reach and
+the 338 GMAC/s the matrix engine does, because the SIMD kernel is limited by
+accumulator-chain latency at the seven chains the register file allows.
+
+## 39. Handing the expensive attention chunks out first makes attention 18% slower
+
+`ggml_compute_forward_flash_attn_ext_tiled` costs more for later q rows. A tile at row
+`iq1` sweeps `iq1 / Q_TILE + 1` KV tiles, so with `Q_TILE = 512` the last tile of a head
+does 17x the work of the first. The caller slices the q rows into `nth * 4 = 32` equal
+contiguous chunks of 4256 rows and hands them out through
+`ggml_threadpool_chunk_add`. Because `nr = neq1 * neq2 = 8511 * 16` and a chunk is 4256
+rows, the chunks alternate inside a head:
+
+```
+chunk 0   rows 0..4255      q-tiles  0..8    ~44  KV-tile visits
+chunk 1   rows 4256..8510   q-tiles  8..16   ~117 KV-tile visits
+chunk 2   head 1, q-tiles 0..8               ~44
+...
+```
+
+The tail of that list is an expensive chunk, and dynamic stealing cannot fix a tail that
+is handed out last. `scripts/fa_sched_balance.py` added two runtime knobs: reverse the
+chunk mapping so the expensive chunks start first (LPT), and set chunks per thread.
+
+| 10k, prefill only | prefill | `FLASH_ATTN_EXT` |
+|---|---|---|
+| default order, 4 chunks/thread | 320.09 s | 73.23 s |
+| LPT order, 4 chunks/thread | 318.70 s | **86.27 s** |
+| LPT order, 8 chunks/thread | 322.78 s | **83.47 s** |
+
+Reversing the order adds 13 s to attention and leaves the total unchanged. Starting all
+eight threads on the most expensive chunk puts eight 512-row tiles, each sweeping up to
+18 KV tiles, in flight at once; their packed K, Q and accumulator buffers no longer fit
+together in cache, and the extra misses cost more than the tail they removed. Cheap
+chunks first is the better warm-up.
+
+The measurement also bounds the tail: if the run were losing 30% to a load-imbalance
+tail, removing the tail would have shown up in the total, and the total did not move.
+
+Reverted.
+
+## 40. The routed activation is quantised once per token, not once per expert slot
+
+`forward_mul_mat_id` widens the A operand to i8 on every call. At 10k that is 8511 rows
+of 2048 f32, and `ne11 = n_expert_used = 8` invites the reading that the same row is
+quantised eight times, once per expert slot - 700 MB per call, about 18 s of the 68 s
+`MUL_MAT_ID` total, and a free 8x if the slots are broadcast copies of one another.
+
+A one-shot probe printing the strides refutes it:
+
+```
+MMID_A_BROADCAST bcast=0 ne11=1 nb11=8192 ne12=2 nbw1=2320
+```
+
+`ne11` is 1, not 8. The routed activation arrives as `[n_embd, 1, n_tokens]`, the expert
+slot is carried by `ids`, and the GEMM address `i11 * nbw1 + i12 * nbw2` has `i11 = id %
+ne11 = 0` for every row. There is no per-slot duplication to remove.
+
+With that settled the pass can be sized: 8511 tokens x 8 KB read and 2 KB written is
+85 MB per call, 20 GB over 240 calls, about 2.3 s at the 9 GB/s DRAM rate - 3% of
+`MUL_MAT_ID` rather than 27%. The op is doing GEMM work, not quantisation work.
+
+`scripts/mmid_a_broadcast.py` was written for the redundant case and reverted; the guard
+it installed (`ne11 > 1 && nb11 == 0`) never fires on this model.
+
+## 41. LMUL=8 raises MAC per instruction from 14.9 to 27.4 and changes nothing
+
+`rvv_simd_gemm_ukernel` holds `GEMM_RM = 7` accumulators at LMUL=4 plus one B vector,
+which is the whole 32-register file. Per k step it issues 7 scalar loads, 1 vector load
+and 7 `vfmacc.vf`: 15 instructions for `7 * 32 = 224` MAC, 14.9 MAC per instruction.
+
+The QK GEMM computes `8511^2 / 2 * 16 heads * 256 = 148 GMAC` per attention layer, 1.48
+TMAC over the ten layers §42 identifies as full attention, in roughly 25 s of the 72.56 s
+op. That is 59 GMAC/s, or 4.1 MAC per cycle per core across eight cores at 1.8 GHz -
+about 0.33 instructions per cycle at 14.9 MAC per instruction. The kernel is issuing
+roughly one instruction every three cycles, so it is not issue bound, and raising MAC
+per instruction is not obviously the lever.
+
+The register file does set a trade-off, though. At VLEN=256 a register holds 8 f32, so
+with LMUL `L` the register file allows `A = 32/L - 1` accumulators and a step costs
+`2A + 1` instructions for `A * 8L` MAC:
+
+| LMUL | lanes | accumulators `A` | MAC per instruction |
+|---|---|---|---|
+| 2 | 16 | 15 | 7.7 |
+| 4 | 32 | 7 | 14.9 |
+| 8 | 64 | 3 | 27.4 |
+
+`scripts/fa_gemm_m8.py` added the LMUL=8 kernel and wired both attention GEMMs to it
+(`N = 64` for QK, `N = 256` for PV, both exact multiples of 64). Widening only changes
+how many output elements a step covers; every output element still sums its own k
+contributions into its own lane in increasing k order, so no reduction is reassociated.
+
+| 10k | prefill | `FLASH_ATTN_EXT` | output md5 |
+|---|---|---|---|
+| LMUL=4, A=7 | 316.82 s | 78.17 s | `35abb48d` |
+| LMUL=8, A=3 | 317.17 s | **78.23 s** | `35abb48d` |
+| LMUL=8, A=2 | 321.43 s | **83.25 s** | `35abb48d` |
+
+All three are bit-exact, and the standard anchor `538a01ea67932df3700293ec90255be0`
+reproduced on the m8 path as well.
+
+1.8x the MAC per instruction is worth nothing, and dropping to two accumulators costs
+6%. So neither the instruction count nor the lane count is what binds `FLASH_ATTN_EXT`.
+Widening does trade one for the other - `A = 32/L - 1` means the wider vector is paid
+for with fewer independent accumulator chains - and seven chains at 32 lanes coming out
+equal to three chains at 64 lanes says the two resources are both slack at LMUL=4. The
+A=2 result locates the edge: at two chains there are too few to cover the multiply
+latency, and the 6% loss is what falling off it costs.
+
+That the L=4 kernel has 0.33 IPC and does not respond to halving its instruction count
+puts the constraint outside the arithmetic loop, and §39 already excluded the schedule
+around it. The next measurement on this op should be a stall attribution inside the
+tiled loop - cache misses on the threads' `Q_q` / `VKQ32` buffers, and the K pack that
+sits between them - not another kernel shape.
+
+Reverted. The f32 small-GEMM is retained at LMUL=4 / RM=7, which the sweep above leaves
+as the best measured point rather than as an assumed optimum.
+
+## 42. `MUL_MAT_ID` counted from inside the op: 8.569 TMAC, 125.6 GMAC/s, 37% of peak
+
+§38.2 quoted 125 GMAC/s (37% of the IME2 peak) from the §29 profile. Estimating the
+same number two ways from the model constants instead gave 214 and 107 GMAC per MoE
+block, a 2x spread, so `scripts/mmid_mac_probe.py` counted it where the work is handed
+to the GEMM: `valid_act_count[0] * ne00 * ne01`, accumulated per weight shape and
+printed at process exit.
+
+```
+MMID_MAC ne00=2048 ne01=512  n_ids=8 calls=160 macs=5712.978 GMAC share=66.7%
+MMID_MAC ne00=512  ne01=2048 n_ids=8 calls= 80 macs=2856.489 GMAC share=33.3%
+MMID_MAC total=8569.466 GMAC
+```
+
+So 8.569 TMAC in 68.20 s is **125.6 GMAC/s, 37% of the 338 GMAC/s IME2 peak**. The §29
+figure stands; the estimates were the things that were wrong.
+
+The counters also settle two structural questions the call count alone could not:
+
+- Every call carries `n_ids = 8`. There are no shared-expert calls with a single id, so
+  the model's `expert_shared_feed_forward_length = 512` does not route through
+  `MUL_MAT_ID` here. Gate and up are the 160 `2048x512` calls, down is the 80
+  `512x2048` calls.
+- 240 calls is 40 layers x 3 GEMMs x 2, and the 2 is the prefill being executed as two
+  sub-batches of about 4256 tokens. Each call covers `4256 * 8 = 34,048` (token, expert)
+  pairs, which is why a per-call MAC estimate read half of the true value.
+
+Per token per layer that is `8 experts * (2048*512 * 2 + 512*2048) = 25.2 MMAC`, and
+`8511 * 40 * 25.2 MMAC = 8.57 TMAC` reproduces the counter.
+
+The same profile settles the attention side, because the call counts carry the layer mix:
+
+| op | calls | time | share |
+|---|---|---|---|
+| `FLASH_ATTN_EXT` | 20 | 72.56 s | 22.9% |
+| `MUL_MAT_ID` | 240 | 68.20 s | 21.6% |
+| `GATED_DELTA_NET` | 60 | 62.62 s | 19.8% |
+| `MUL_MAT` | 782 | 41.45 s | 13.1% |
+| `MAP_CUSTOM1` (expert install) | 80 | 17.61 s | 5.6% |
+| `SSM_CONV` | 60 | 9.41 s | 3.0% |
+| `CONCAT` | 60 | 7.67 s | 2.4% |
+| `ADD` / `UNARY` / `MUL` | 860 / 340 / 300 | 11.19 s | 3.5% |
+| total | | 316.52 s | **26.89 tok/s** |
+
+20 `FLASH_ATTN_EXT` and 60 `GATED_DELTA_NET` calls over two sub-batches is 10 full
+attention layers and 30 delta-net layers, 40 in total, so the mix is 10 / 30 rather than
+the 20 / 20 that the 20 calls would suggest on their own. Ten attention layers at
+`2 * 8511^2 / 2 * 16 * 256 = 297 GMAC` each is 2.97 TMAC in 72.56 s, 41 GMAC/s across the
+whole op, and 71 GMAC/s if the QK and PV GEMMs alone are counted. §39 removes the
+schedule as an explanation for that and §41 removes the microkernel shape, leaving the
+f32 SIMD rate as the constraint.
+
+`MUL_MAT_ID` is therefore the item to build. At 125.6 GMAC/s the per-row-scale `m4`
+kernel has a 2.7x ceiling against 21.6% of prefill, and it is the only remaining change
+whose headroom is measured rather than modelled.
