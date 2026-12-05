@@ -5091,3 +5091,67 @@ the expected outcome is that it *still* holds, because each row's arithmetic is 
 
 Patch regenerated from the board tree: 18 files, 1988 lines (was 16 files - `ime2_kernels.cpp`
 and `rvv_kernels.h` are newly touched).
+
+## 60.5 Falsified: `hp_m4` cannot be reused for MoE by fixing the call site
+
+§60.4 listed "make `hp_m4` read row `r`'s scale from slot `r`" as the first remaining step, and
+the asm evidence for that was only `flh fa0, 0(t6)` / `flh fa1, 64(t2)`: both read offset 0. An
+offset read is not by itself proof that rows 1-3 are wrong, so this was measured.
+
+**The measurement.** `scripts/hp_4row_gemm_check.py` installs a check that, on the first call to
+`gemm_kernel_i8i4_hp`, packs four real rows with `quantize_a_4row_i8_hp_perrow`, runs one
+`count_m = 4` call, and compares against four `count_m = 1` calls on the same rows and the same
+B tile. The packer was already proven byte-identical to four single-row packs (§60.3), so any
+output difference belongs to the kernel. Two amplitude sets:
+
+| rows' amplitudes | bad outputs (of 64, per row) | `got/ref` at output 0 | max rel err per row |
+|---|---|---|---|
+| 1, 1, 1, 1 (scales nearly equal) | [0, 64, 64, 64] | [1, 0.987, 1.006, 0.993] | [0, 0.35, 3.6, 1.73] |
+| 1, 16, 256, 4096 | [0, 64, 64, 64] | [1, 0.0617, 0.00393, 0.000242] | [0, 0.959, 0.997, 1] |
+
+Row 0 is bit-exact in both. In the second row group the value ratio lands on the amplitude ratio
+itself, `1 : 1/16 : 1/256 : 1/4096` to three digits, which is what a kernel applying row 0's
+scale to every row produces. The first row group has all four scales nearly equal, so the ratios
+sit at 1 and only the residual 0.35 / 3.6 / 1.73 relative differences remain — those come from
+the packer writing four slightly different subblock scales that the kernel then ignores.
+
+**Why this is more than an offset.** The inner loop derives the second row group's scale rather
+than loading it:
+
+```
+fmul.h fa2, fa0, 16.0          // fa2 = fa0 * 16
+vfmul.vf v16, v12, fa0         // row 0 combined scale
+vfmul.vf v17, v12, fa2         // second group combined scale
+vpack.vv v0, v17, v16, 3       // the only scale operand the dot reads
+```
+
+One `vpack` feeds the `vmadotsu.hp` / `vmadotu.hp` scale operand, and those eight instructions
+select it with immediates 0-7. Four independent rows therefore need four combined scale vectors
+and a wider or differently packed scale operand, and the zp-correction path (`vfmul.vf v12, v10,
+ft1` onwards) folds all four rows through the single `v10 = zp * v16`. That is a rewrite of the
+inner loop, not a change to which offset is loaded. The ×16 derivation is the kernel stating its
+assumption outright.
+
+**Consequence for the 2.6x.** The prize is unchanged and still real: `hp_bench` measures m1 at
+18.1 GMAC/s on one row of work and m4 at 47.0 GMAC/s on four rows of the same work, so the same
+MAC count costs `4/18.1 = 0.221` against `1/47.0 = 0.0213` time units, a 2.6x ratio (`MUL_MAT_ID`
+68.2 s → ~26 s, 10k prefill 296 s → ~254 s, 28.7 → 33.6 tok/s). It now costs an asm rewrite, with
+the `vmadotsu.hp` scale-operand encoding as the open unknown. §60.4's step 1 was mispriced.
+
+### 60.5.1 Harness faults found while measuring this
+
+Three faults, each of which hid the result behind a silent early exit rather than an error:
+
+1. **Re-entry.** The check calls `gemm_kernel_i8i4_hp`, which is the function the hook sits in,
+   so the check recursed into itself and overflowed the stack (SIGSEGV 139). A `thread_local`
+   flag plus an `exchange` claim on a `static atomic` fixes it.
+2. **Exit in the hook.** With `exit(0)` in the hook rather than at the end of the check, the
+   nested call returned from the check and then exited the process before the first call had
+   finished. The process ended with status 0 and printed nothing, which reads as "the hook never
+   fired".
+3. **Multi-thread exit.** The hook fires on every worker, and any of them would call `exit(0)`
+   while another was mid-check. `claimed.exchange(1)` makes exactly one thread run it.
+
+`scripts/hp_4row_exit_fix.py`, `hp_4row_single_thread.py`, `hp_4row_milestones.py` and
+`hp_4row_scale_probe.py` are the successive patches that isolated these; all four now no-op
+against the reverted tree, and the tree carries only the §60 packer plus its self-check hook.
