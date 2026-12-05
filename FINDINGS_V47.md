@@ -3952,6 +3952,11 @@ totals kept refusing to reconcile. Any MAC estimate for attention here must incl
 
 ### 49.6 The one clean opportunity: QK runs at half vector width
 
+**Unverified, see §50.5.** This subsection assumes `vlenb = 128`, i.e. an f32 LMUL=4 vector
+holding 128 elements, on the strength of a `vlenb` print from the GEMM bench. §50.5 records
+that the same library reports 32 for this board elsewhere, and that the board is on record
+as reporting 32. The measurements below stand; the explanation of them does not.
+
 `vlenb = 128`, so an f32 LMUL=4 vector holds 128 elements. `simd_gemm_bench.py` on
 synthetic f32 buffers:
 
@@ -3982,3 +3987,107 @@ hardware for the reason §47 gives, and §49 changes only which parts are cheap.
 Two claims recorded earlier in this session are withdrawn by this section: "FA is 48%
 thread-utilised / balance bound" (49.5) and "the QK GEMM is 20x slower in situ than in
 isolation" (49.5). Both came from the wrong divisor and a MAC model that omitted heads.
+
+## 50. Gated delta net: 20% of prefill, sitting on the f32 vector limit
+
+GDN was the largest op in the 10k profile that had never been examined: 62.42 s of 318 s,
+60 calls, 19.7% of prefill. It is not a missed optimisation. It is the f32 vector unit
+running at its own rate, and the one change that would speed it up moves the anchors.
+
+### 50.1 The shapes, measured rather than inferred
+
+An env-gated one-shot print in `ggml_compute_forward_gated_delta_net_one_chunk` (removed
+again; the tree is byte-identical to the patch):
+
+    S_v = 128   H = 32   n_tokens = 8511   n_seqs = 1   K = 1   kda = 0   S_k = 128
+
+So per token per head the op does four passes over a 128 x 128 state matrix: one decay
+scale, `delta[j] = dot(row j, k)` over 128 rows, the rank-1 update `row j += delta[j] * k`,
+and `attn[j] = dot(row j, q)`. That is 65,536 MAC per token-head, and
+
+    8511 tokens x 32 heads x 30 layers x 65,536 MAC = 535.5 GMAC
+
+against 62.42 s, i.e. **8.58 GMAC/s aggregate, 1.07 per thread**.
+
+The op parallelises correctly: with `-t 1/2/4/8` on a 541-token prompt the GDN time goes
+30.70 / 15.20 / 7.60 / 3.94 s, which is 7.8x on 8 threads. Nothing to fix there, and the
+per-thread rate is identical at 541 tokens and at 8511, so the measurement is stable.
+
+### 50.2 Where the time actually goes
+
+`scripts/gdn_pass.c` (the four passes timed separately, single core) and
+`scripts/gdn_rows.c` (the whole token-head, and a rewrite):
+
+| pass | us per token-head | share |
+| --- | --- | --- |
+| decay scale over S | 2.95 | 13% |
+| `delta[j] = dot(row j, k)` | 7.31 | 33% |
+| rank-1 update `row j += delta[j] * k` | 4.83 | 22% |
+| `attn[j] = dot(row j, q)` | 7.31 | 33% |
+| total | 22.40 | |
+
+22.40 us at 2.2 GHz is 49,280 cycles for 65,536 MAC: **1.33 MAC per cycle**. Each 128-element
+dot costs 125 cycles, so the f32 vector unit here retires roughly one element per cycle
+whatever the LMUL. That is the whole story of this op. There is no algorithmic waste to
+remove: every one of the four passes is required by the recurrence, and each is already a
+single vector loop over contiguous memory.
+
+### 50.3 The one rewrite that works is not allowed, and the one that is allowed does not work
+
+The obvious suspicion is the 256 `vfredusum` reductions per token-head, each a serial tree
+followed by `vfmv_f_s` that drains the vector unit. `scripts/gdn_rows.c` keeps eight rows in
+flight, each with its own m8 accumulator and its own 64-lane reduction, so every row's
+summation order is untouched - and the row update and the attention dot share one read:
+
+    bits: state=identical delta=identical attn=identical
+    A one row at a time       23.19 us    2.83 GMAC/s
+    B eight rows in flight    23.49 us    2.79 GMAC/s
+    speedup 0.99x
+
+Bit-identical, as designed, and completely neutral. The reductions were never on the
+critical path in a way that mattered, so this line of attack is closed by measurement.
+
+The measurement did find one real lever: the same dots at **LMUL=4 take 4.77 us against
+7.31 us at LMUL=8, a 1.53x**, which on the two dot passes alone is 15% of the op. It cannot
+be used. Changing LMUL changes which lanes accumulate which elements and changes the width
+of `vfredusum`, so the sums differ in the last bits; that is not a rounding argument that
+survives an 8511-step recurrence, and the anchors would move. Rejected on the accuracy
+invariant, recorded here so it is not rediscovered as an opportunity later.
+
+### 50.4 Conclusion
+
+GDN is within 1.3x of the throughput this unit gives any f32 code, and the remaining 1.3x is
+unreachable without moving outside the exact-bit contract. Its 62.42 s stands, which also
+means the 200 tok/s target does not have 62 s of fat in it - there is nothing here to
+recover.
+
+### 50.5 A contradiction that has to be recorded, not resolved
+
+`__riscv_vlenb()` reports **128 inside libggml-cpu** and **32 in a standalone program built
+with the same compiler and the exact `-march`/`-mabi` from `compile_commands.json`**:
+
+    library  (GDN probe):  vlenb=128  e32m4=128  e32m8=256
+    standalone (same flags): vlenb=32  e32m4=32   e32m8=64
+
+Only one `libggml-cpu.so` exists, `taskset` shows the kernel exporting exactly 8 CPUs, and
+a per-core sweep of the standalone binary reports 32 on all of them. There are no `-mrvv-*`
+or `Zvl` flags anywhere in the build, no macro redefining `vlenb` in the SpacemiT headers,
+and the comparison binary was linked from the same `/usr/bin/g++`.
+
+This matters beyond bookkeeping, because it decides what §49.6's QK-at-half-width result
+means. The GEMM bench numbers (8.46 GMAC/s at N=64 against 16.69 at N=1024) are exactly a
+2x for a 4x column count, which is what a 128-lane register with 64 useful lanes predicts,
+and is not what a 32-lane register predicts. So the library behaves as if it has 128 lanes
+while the same code compiled outside it says 32.
+
+Until that is explained, §49.6's KV-pairing recommendation is **unverified**: the arithmetic
+that motivates it depends on which of the two numbers is real. The right next step is a
+one-line probe that records `vlenb` on the worker thread that runs the GEMM, printed by the
+GEMM path itself rather than by a neighbouring op, and to repeat `scripts/simd_gemm_bench.py`
+pinned to a single CPU. Neither was done in this session.
+
+A third data point already exists in this file and favours 32: the
+`flash_attn_ext_supported_d_vlen1024_vf16` kernels are gated on `__riscv_vlenb() == 128`,
+they are not selected on this board, and that gate is evaluated inside the same library. So
+the library returns 32 on that path and 128 on the GDN probe's path. Resolving that is what
+the two experiments above are for.
