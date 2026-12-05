@@ -1702,7 +1702,7 @@ index ebd4e34..72ddb3c 100644
          /*.mem_size   =*/ ggml_tensor_overhead()*8,
          /*.mem_buffer =*/ NULL,
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index f896b83..2ee3755 100644
+index f896b83..c1edb72 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -859,24 +859,18 @@ static buft_list_t make_cpu_buft_list(const std::vector<llama_device> & devices,
@@ -1764,7 +1764,28 @@ index f896b83..2ee3755 100644
      // add the CPU buffer type
      for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
          ggml_backend_dev_t dev = ggml_backend_dev_get(i);
-@@ -1307,6 +1317,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -1238,7 +1248,19 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
+         }
+         // Shared-bank RAM is bank x one layer. Cap it at the old bank=32-per-layer budget.
+         const int32_t n_moe_layers = pimpl->moe_experts->layer_count();
+-        constexpr int32_t kMoeSlotBankRamBaseline = 32;
++        // MOE_BANK_CAP_BEGIN
++        // Cap in slots per layer. Default 32 preserves the original behaviour;
++        // LLAMA_MOE_SLOT_BANK_CAP lifts it for experiments. Section 65 showed the
++        // bank is not free cache, it relocates traffic from the page cache to the
++        // device, so the right cap is a measurement rather than a constant.
++        int32_t kMoeSlotBankRamBaseline = 32;
++        if (const char * cap_env = std::getenv("LLAMA_MOE_SLOT_BANK_CAP")) {
++            const int32_t cap_val = (int32_t) std::atoi(cap_env);
++            if (cap_val >= 32) {
++                kMoeSlotBankRamBaseline = cap_val;
++            }
++        }
++        // MOE_BANK_CAP_END
+         if (n_moe_layers > 0 && params.moe_slot_bank > kMoeSlotBankRamBaseline * n_moe_layers) {
+             throw std::runtime_error("MoE shared slot bank exceeds the bank=32-per-layer RAM budget");
+         }
+@@ -1307,6 +1329,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
      if (cpu_dev == nullptr) {
          throw std::runtime_error(format("%s: no CPU backend found", __func__));
      }
@@ -1779,7 +1800,7 @@ index f896b83..2ee3755 100644
  
      // calculate the split points
      bool all_zero = tensor_split == nullptr || std::all_of(tensor_split, tensor_split + n_devices(), [](float x) { return x == 0.0f; });
-@@ -1747,7 +1765,30 @@ ggml_tensor * llama_model_base::create_expert_tensor_from_manifest(llama_model_l
+@@ -1747,7 +1777,30 @@ ggml_tensor * llama_model_base::create_expert_tensor_from_manifest(llama_model_l
              __func__, tn.str().c_str()));
      }
  
