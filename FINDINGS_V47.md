@@ -2984,3 +2984,84 @@ The rule that comes out of it: an ablation that doubles a component in the
 dispatched code, on a clean machine, adjacent to its baseline, is the only thing
 that has produced a correct number here. Everything derived from shares, ratios, or
 bandwidth ceilings has been wrong at least once.
+
+## 37. The conv-state concat is a transpose, and it was costing 14.3% of prefill
+
+A fresh 10k op profile on the tree §35 left behind, taken because the earlier tables
+did not reconcile with the op total:
+
+| op | time | share |
+|---|---|---|
+| `FLASH_ATTN_EXT` | 73.66 s | 19.7% |
+| `MUL_MAT_ID` | 68.20 s | 18.2% |
+| `GATED_DELTA_NET` | 62.42 s | 16.7% |
+| `CONCAT` | **53.76 s** | **14.3%** |
+| `MUL_MAT` | 41.47 s | 11.1% |
+| `MAP_CUSTOM1` | 27.16 s | 7.2% |
+| `SSM_CONV` | 9.28 s | 2.5% |
+| rest | ~32 s | ~8.7% |
+| total | 368.35 s | 23.11 tok/s |
+
+`CONCAT` at 53.76 s over 60 calls for pure copying is the anomaly. Two things had to
+be corrected before it could be worked on.
+
+**The ops.cpp concat is dead for this model.** §33's lesson repeated itself
+immediately: `ime.cpp` intercepts `GGML_OP_CONCAT` for F32 and dispatches to
+`spacemit_kernels::rvv::forward_concat<int32_t>` in `spacemit/rvv_kernels.cpp`, so
+`ggml_compute_forward_concat_f32` - including the row-copy fast path added earlier -
+never runs. A probe placed in ops.cpp printed nothing on a full 6-minute 10k run,
+which is what exposed it. The probe gated on `ith == 0` was a false lead; the
+function simply was not called.
+
+**The shape is a transpose.** `models/delta-net-base.cpp:build_conv_state`:
+
+```
+conv_states = reshape(conv_state, conv_kernel-1, conv_channels, n_seqs);
+qkv_mixed   = transpose(qkv_mixed);              // [n_tokens, conv_channels]
+conv_input  = concat(conv_states, qkv_mixed, 0); // [n_tokens+3, conv_channels]
+```
+
+`dst` is token-major, so element (t, c) sits at `t*nb0 + c*nb1` with `nb0 = 4`:
+contiguous along **tokens**. `src1` arrives transposed, so element (t, c) sits at
+`t*nb10 + c*nb11` with `nb11 = 4`: contiguous along **channels**. The generic loop
+sweeps `i0` (tokens) for a fixed `i1`, which makes it read four bytes from a fresh
+`src1` cache line and write four bytes into a fresh `dst` cache line on every
+iteration:
+
+```
+per call   4096 channels x 8514 tokens = 34.9M elements
+traffic    34.9M x 2 lines x 64 B = 4.5 GB for 280 MB of payload
+x 60       ~268 GB of line traffic
+```
+
+### 37.1 The fix, and what it bought
+
+Blocked transpose through an 8 KB L1 scratch, the third use of the pattern in this
+tree after `SSM_CONV` (§30.6) and the attention K pack (§35). `BC = 32` channels are
+gathered per token with one contiguous read, then `BT = 64` tokens are written per
+channel with contiguous stores, reading the scratch on an L1-resident stride. Every
+copied value lands at an unchanged address, so it is bit-exact by construction.
+
+`scripts/concat_transpose_block.py`.
+
+| 10k | prefill | tok/s | `CONCAT` |
+|---|---|---|---|
+| before | 368.35 s | 23.11 | 53.76 s |
+| after | **316.35 s** | **26.90** | **7.61 s** |
+| delta | **-52.00 s (-14.1%)** | +16.4% | 7.07x |
+
+All three hashes re-checked: `538a01e…`, `9df75ff…`, `35abb48…`.
+
+7.61 s is still above the ~2 s that 16.8 GB of payload implies at 9 GB/s, so the
+scatter's scalar strided-from-L1 inner loop is the remainder. It is 2.4% of the pass
+now, and tuning `BT`/`BC` or vectorising that store is worth at most ~1.5%.
+
+### 37.2 What this says about the earlier table-cannot-be-rescaled claim
+
+§34 made the point that measured per-section shares do not survive a change of tile
+size. This is the same failure from the other direction: `CONCAT` never appeared in
+any of the attention work because it is not attention, and no amount of rescaling the
+attention table would have found it. The 53.76 s only became visible when the whole
+pass was profiled as one list after the tree changed. Profiling the full op list on
+the current tree, before optimising any part of it, is cheaper than reasoning about
+which part matters.
