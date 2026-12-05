@@ -4329,3 +4329,114 @@ unit at 1.33 MAC/cycle (50), `MUL_MAT` to 289 GMAC/s, expert reads to the 1.05 G
 ceiling, and `MUL_MAT_ID` to the scale granularity that defines the reference stream. The
 sum of the remaining identified wins is single-digit percent against a target that needs
 7x.
+
+## 53. QK runs on two KV tiles at once: 10k prefill 317.6 -> 304.2 s
+
+Section 51 falsified widening PV and concluded that attention GEMM throughput was not
+instruction-count bound. That conclusion was too broad, and the reason it was drawn wrong
+is visible in section 51's own probe: it printed the shapes as `QK N=64` and `PV N=256`
+while noting `vlenb = 128`, and then only tested PV.
+
+### 53.1 The shape sweep, in process
+
+`scripts/fa_gemm_bench2.py` registers one `simd_gemm_nc` at M=512 K=256 on a flat,
+L2-resident buffer, at four widths, and pins to one CPU:
+
+| N | per call | total for the same 64 columns | GMAC/s |
+|---|---|---|---|
+| 32 x4 | 0.978 ms | 3.913 ms | 1.07 |
+| 64 x2 | 1.013 ms | **2.027 ms** | 4.14 |
+| 128 x1 | 1.046 ms | **1.046 ms** | 16.04 |
+| 256 x1 | 1.948 ms | 1.948 ms | 17.23 |
+
+Cost per **call** is flat across N = 32, 64 and 128, and doubles at 256 — which is exactly
+one more m4 group at vlenb = 128. The machine charges for the lanes it reserves, not the
+lanes that hold live output. So QK at DK = 64 spends half of every group on nothing, while
+PV at DV = 256 is already full width. Section 51 tested the one shape that could not show
+the effect.
+
+This also corrects section 51's conclusion from "not instruction-count bound" to
+"instruction-count bound, but only where N is below the group width". The two statements
+differ in which shapes are worth touching.
+
+### 53.2 The change
+
+`scripts/fa_qk_pair.py`. QK now takes two adjacent KV tiles in one call at N = 128, halving
+its instruction count. PV stays per tile.
+
+Why PV cannot be merged, and QK can:
+
+- `simd_gemm_nc` overwrites C, and a GEMM has no cross-lane operation, so column j of the
+  pair runs the same vfmacc sequence as column j of a lone tile.
+- The softmax still advances one 64-tile at a time in the original order, so `M`, `S` and
+  the `expf(Mold - Mnew)` rescale sequence are untouched. That sequence is precisely what
+  the masked anchor detects when the tile height itself changes (section 43.2), so it is
+  the thing that must not move.
+- PV's two halves have the rescale of `VKQ32` between them, so merging would reorder the
+  accumulation. It gets a row stride instead (`simd_gemm_lda`), because `KQ` now holds 128
+  columns and PV reads 64 of them.
+
+Skipping is preserved: both halves' masks are built before the GEMM so a fully masked pair
+costs only the scan, and a half that is masked out never touches `VKQ32`.
+
+Probe confirming the shape actually used, `M=512 K=256 N=128 n_tiles=2`.
+
+### 53.3 The measurement
+
+Two clean builds, adjacent, same machine state, all three anchors checked on each:
+
+| 10k | prefill | tok/s | `FLASH_ATTN_EXT` |
+|---|---|---|---|
+| baseline | 317.64 s | 26.79 | 79.24 s |
+| QK paired, N=128 | **304.20 s** | **27.98** | **70.15 s** |
+| delta | **-13.44 s (-4.2%)** | **+4.4%** | **-9.09 s (-11.5%)** |
+
+```
+538a01ea67932df3700293ec90255be0   standard, -n 60
+9df75ffe92613a3f028587a53f6e69da   435-word masked, -ub 1024 -n 32
+35abb48ddafd70f4e11bf3b063dbd7ba   10k, -ub 10240 -n 32
+```
+
+FA fell 11.5%, close to the 50% of QK's 42.8% share that halving the instruction count
+predicts, less the extra K pack and mask traffic for two tiles in one pass.
+
+### 53.4 Correction: the two clusters are x100 and a100
+
+Section 51 explained the in-process `vlenb = 128` as the IME2 path bringing the core up in
+1024-bit mode, and stated that the standalone tests on CPUs 0-7 ruled out a cluster
+explanation. Both parts are wrong.
+
+```
+processor 0-7   uarch : spacemit,x100    marchid 0x8000000058000002
+processor 8-15  uarch : spacemit,a100    marchid 0x8000000041000002
+```
+
+and the backend announces which one it uses:
+
+```
+CPU_RISCV64_SPACEMIT: num_cores: 16, num_perfer_cores: 8, perfer_core_arch_id: a064,
+                      exclusive_main_thread: 0, use_ime1: 0, use_ime2: 1, cpu_mask: ff00
+```
+
+`cpu_mask: ff00` is harts 8-15, the a100 cluster. The shell is confined to
+`Cpus_allowed_list: 0-7` (the x100 cluster; `taskset -c 8..15` returns `EINVAL`), so every
+standalone binary in section 51 — 25 unpinned runs and all eight pinned ones — measured
+x100, while llama measures a100. The 128 vs 32 split is two different cores, not one core
+in two modes.
+
+The mechanism therefore needs no mode switch, and the observation that the `*_vlen1024_*`
+kernels are gated on `vlenb == 128` and still unselected is explained by `d = 256`, as
+section 51 already noted.
+
+What this does not change is any measurement in this file: they were all taken through
+llama, so they were all taken on a100 at `vlenb = 128`. What it does mean is that a
+standalone microbenchmark on this board is measuring the other cluster unless it first
+moves itself to harts 8-15.
+
+### 53.5 Reproducibility defect fixed
+
+`patches/v47-35b-a3b-llama-omni.diff` was produced by `git diff`, which omits untracked
+files, so `ggml/src/ggml-cpu/spacemit/ssm_conv_rvv.cpp` was never in it and the patch could
+not rebuild the board tree from a clean checkout. Found when a restore left CMake unable to
+find the file. The patch is now generated after `git add -N`, carries 16 diff blocks, and is
+verified to round-trip: clean tree -> apply -> `git diff` is byte-identical to the patch.
