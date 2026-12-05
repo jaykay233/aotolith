@@ -3688,3 +3688,115 @@ Until the comparator is fixed there is no way to tell a genuine fp16 accumulatio
 difference from a harness artefact, and the next run should be spent fixing the comparator
 rather than on another 11-minute end-to-end hash. A comparator that agrees on the
 131-word prompt - where the hashes agree - is the precondition for trusting it at 435.
+
+## 47. The kernel roofline: `MUL_MAT_ID` is latency bound, and attention is 30x worse than it
+
+§44 blamed `MUL_MAT_ID`'s 37% of peak on B weights being re-streamed from L2 at 63 GB/s.
+Measuring the kernel on its own, with no model and no file I/O, shows that is wrong: the
+rate is flat as the B working set grows 250x, so there is no bandwidth wall to break. The
+same measurement also puts the whole pipeline on a common footing for the first time, and
+the ranking it produces is not the ranking the time shares suggested.
+
+### 47.1 The hp m1 kernel, measured alone
+
+`scripts/hp_bench.py` runs `gemm_kernel_i8i4_hp` on synthetic A and B, single threaded, on
+a core that can execute the SpacemiT dot instructions. Payload bytes are arbitrary - both
+kernels read them as signed nibbles - and the fp16 scale fields are written by type so no
+NaN enters. Two things are varied: N, and therefore the size of B.
+
+| shape | n | K | B size | GMAC/s | GB/s | ms/call |
+| --- | --- | --- | --- | --- | --- | --- |
+| one N32 tile, B fits L1 | 32 | 2048 | 0.04 MB | 16.7 | 10.0 | 0.004 |
+| 64 tiles, B in L2 | 2048 | 2048 | 2.36 MB | 18.0 | 10.1 | 0.233 |
+| 256 tiles, B larger than L2 | 8192 | 2048 | 9.44 MB | 18.1 | 10.2 | 0.928 |
+
+18.1 GMAC/s per core is 8.2 MAC per cycle at 2.2 GHz, 5.4% of the 338 GMAC/s figure this
+file has been using as peak. Times eight threads that is 145 GMAC/s, against the 125.6
+GMAC/s the op actually achieves in the model (§42), so the op's rate is just this kernel's
+rate. There is no gap between kernel and op to close.
+
+The important row is the pair that differ only in B size. Going from 2.36 MB to 9.44 MB of
+B - past L2 - moves the rate by 0.5%. A kernel waiting on memory cannot do that. The first
+row, with all of B in L1, is *slower* (16.7), because one N32 tile per call leaves the call
+overhead and the A decode unamortised; the run-to-run spread on that row is a few GMAC/s,
+so treat 13-17 as the value.
+
+So `MUL_MAT_ID` is bound by instruction latency inside the kernel. §41 measured the same
+thing from the other end: 0.33 IPC on the QK GEMM, one instruction issued every three
+cycles, which is a dependency chain that nothing else can fill. Batching rows, reusing B
+panels, and prefetching expert weights all leave that chain untouched, which is why the
+panel-reuse experiment recorded earlier came back empty while the traffic arithmetic in
+§44.1 said it should have won.
+
+### 47.2 Four rows are worth 2.6x, and not for the reason §44 gave
+
+The same harness with the four-row A layout, through the existing `hp_m4`:
+
+| shape | n | K | B size | GMAC/s | GB/s | ms/call |
+| --- | --- | --- | --- | --- | --- | --- |
+| 4 rows | 2048 | 2048 | 2.36 MB | 47.4 | 6.7 | 0.354 |
+| 4 rows | 8192 | 2048 | 9.44 MB | 47.0 | 6.6 | 1.429 |
+
+47.0 GMAC/s per core for four rows, and 6.6 GB/s instead of 10.2, so batching four rows cuts
+B traffic by only 1.5x as measured while raising throughput 2.6x. The gain comes from four
+independent accumulator chains filling the latency that one row leaves idle, not from the
+4x traffic reduction §44.1 projected. That number was wrong in both directions: the traffic
+does not fall 4x (the kernel still re-reads B per k sub-block), and the traffic was not the
+constraint.
+
+The 2.6x is real and is the size of the prize for a bit-exact four-row MoE kernel: 68.20 s
+becomes about 26 s, 42 s off prefill. §45 and §46 established that the existing four-row
+kernel cannot be reused for it because it shares row 0's scales, so that prize needs the
+per-row-scale version.
+
+### 47.3 The TCM staging path is unavailable on this machine
+
+The staged path that feeds the IME2 matrix engine is behind `SPACEMIT_DISABLE_TCM`. Turning
+it off aborts immediately:
+
+```
+ime.cpp:1771: wait tcm buffer failed for cpu_id: 7
+```
+
+with, at startup, `alloc_chunk: open(/dev/tcm_sync_mem) failed, errno=2`. The TCM staging
+buffers need `/dev/tcm_sync_mem`, which this environment does not provide, so the engine
+route is not reachable here and the RVV dot kernels are the entire budget. That is worth
+stating plainly rather than treating `SPACEMIT_DISABLE_TCM=1` as a tuning choice.
+
+### 47.4 Efficiency per op, which reorders the work
+
+With a rate for each op, the 10k prefill splits like this:
+
+| op | time | MACs | rate | share of time | share of MACs |
+| --- | --- | --- | --- | --- | --- |
+| `FLASH_ATTN_EXT` | 72.56 s | 297 GMAC | **4.1 GMAC/s** | 22.9% | 1.2% |
+| `MUL_MAT_ID` | 68.20 s | 8.569 TMAC | 125.6 GMAC/s | 21.6% | 35% |
+| `GATED_DELTA_NET` | 62.62 s | small | - | 19.8% | - |
+| `MUL_MAT` | 41.45 s | ~12 TMAC | 289 GMAC/s | 13.1% | 49% |
+| `MAP_CUSTOM1` | 17.61 s | 0 | 0 | 5.6% | 0 |
+| `CONCAT` | 7.67 s | 0 | 0 | 2.4% | 0 |
+
+The `MUL_MAT` MAC count is the op's own rate times its own time, so it is consistent rather
+than independent; the others are counted or derived from counters in §42.
+
+Attention is the outlier. It moves 1.2% of the MACs in 22.9% of the time, at 4.1 GMAC/s -
+1.2% of the 338 GMAC/s figure, and *four times worse per MAC than the MoE kernel* that §44
+was worried about. Per core that is 0.5 GMAC/s, 0.23 MAC per cycle. A kernel doing that
+little arithmetic per byte is not arithmetic bound at all: §43 already attributed 34% of its
+thread-seconds to K repacking, and the rest is tile bookkeeping. Nothing in this file has
+been attacking the largest inefficiency; the work has been going to the ops that were
+largest by time share, which is the same as largest by inefficiency only if all ops are
+equally inefficient, and they are not.
+
+### 47.5 What the numbers imply for the target
+
+Measured MAC work for 10k prefill is about 21 TMAC (8.569 counted in MoE, ~12 in dense, 0.3
+in attention, plus GDN). At the best rate any kernel here reaches - 47.0 GMAC/s per core,
+376 GMAC/s over the eight threads - that is 56 s, or 178 tok/s. The current 316.5 s is 5.7x
+that, and almost all of the gap sits in attention, `MUL_MAT_ID`, GDN, and 25 s of pure
+packing ops.
+
+So 200 tok/s at 10k is not reachable by tuning: it needs the eight columns of the X100 cores
+as well, and it needs attention to stop spending 96% of its time on things that are not
+multiply-accumulate. Both are real pieces of work, and the next one started should be
+attention, because it is the furthest from its own roofline and has the most to give.
