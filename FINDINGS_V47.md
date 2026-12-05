@@ -4440,3 +4440,101 @@ files, so `ggml/src/ggml-cpu/spacemit/ssm_conv_rvv.cpp` was never in it and the 
 not rebuild the board tree from a clean checkout. Found when a restore left CMake unable to
 find the file. The patch is now generated after `git add -N`, carries 16 diff blocks, and is
 verified to round-trip: clean tree -> apply -> `git diff` is byte-identical to the patch.
+
+## 54. The FA split after pairing, and the scalar maximum
+
+### 54.1 Two falsifications first
+
+**PV cannot be widened by splitting M.** The recorded plan was to halve M from 512 to 256 so
+PV "fits one m4 group". N is what a group covers, not M, so splitting M cannot change it,
+and the sweep in 53.1 already says N=256 is the *most* efficient width measured
+(17.23 GMAC/s against 16.04 at N=128). Nothing to win; withdrawn.
+
+**The idle x100 cluster cannot be added on top.** The backend binds to harts 8-15
+(`cpu_mask: ff00`, `num_perfer_cores: 8`, `perfer_core_arch_id: a064`), leaving the eight
+x100 cores unused, so running `-t 16` looked like free capacity. Measured at 541 tokens:
+
+| threads | prompt eval |
+|---|---|
+| 8 (a100 only) | 26930 ms / **20.09 tok/s** |
+| 16 (both clusters) | 30248 ms / **17.89 tok/s** |
+
+Slower. The x100 cores are the low-clock vector-narrow cluster (vlenb = 32 against 128), and
+the IME offload still lands on a100, so adding them splits the work across two very unequal
+halves and loses more to imbalance than it gains. `SPACEMIT_PERFER_CORE_ID` cannot mix the
+clusters either: it aborts when a listed core's arch does not match
+`SPACEMIT_PERFER_CORE_ARCH`.
+
+### 54.2 The split after pairing
+
+`scripts/fa_sections2.py` re-times the restructured loop (section 49's timers were built on
+the one-tile version). 10k, one ubatch:
+
+| section | thread-s | share |
+|---|---|---|
+| softmax | 187.0 | 31.6% |
+| pv | 155.6 | 26.3% |
+| qk | 152.1 | 25.7% |
+| kpack | 48.8 | 8.3% |
+| mask | 35.3 | 6.0% |
+| vpack | 7.2 | 1.2% |
+| post | 4.9 | 0.8% |
+
+`qk` is 152.1 s where section 49 measured 264.0 s, so the pairing halved the largest section
+and softmax is now first. That is worth knowing on its own: the section that had been
+assumed to be a memory-bound rescale is not.
+
+### 54.3 The maximum is 66.7% of softmax
+
+Splitting the softmax slot three ways inside the row loop:
+
+| | thread-s | share of softmax |
+|---|---|---|
+| per-row max | **100.4** | **66.7%** |
+| running-state rescale | 11.7 | 7.8% |
+| exponentials | 38.4 | 25.5% |
+
+The rescale, which is the part that touches the 512 KB accumulator, is the *smallest* of the
+three. The largest is `ggml_vec_max_f32`, and it is a scalar loop:
+
+```c
+float max = -INFINITY;
+for (int i = 0; i < n; ++i) {
+    max = MAX(max, x[i]);
+}
+```
+
+109.7M row-visits by 64 elements each at 100.4 thread-s is 2013 cycles per row, about 31
+cycles per element, which is the price of a dependent compare-select with no vectorisation.
+
+### 54.4 The change and the result
+
+`scripts/vec_max_rvv.py` reduces the row with `vfredmax` over an m4 group instead of the
+scalar loop. Taking a maximum is order-independent for finite values, so this is bit-exact
+on its own terms rather than by a tolerance argument - which makes it the one rearrangement
+in this loop that does not need section 43.2's protection. The `-INFINITY` seed is kept, so
+an all-masked row still returns `-INFINITY` and the caller's skip branch fires as before.
+
+NaN and signed zero are the cases where a reduction is not order-free, and neither reaches
+this function: attention scores here are finite or `-INFINITY` by construction.
+
+| 10k | prefill | tok/s | `FLASH_ATTN_EXT` |
+|---|---|---|---|
+| QK paired (53.3) | 304.20 s | 27.98 | 70.15 s |
+| + vectorised max | **297.19 s** | **28.64** | **66.45 s** |
+| delta | **-7.01 s (-2.3%)** | **+2.4%** | **-3.70 s (-5.3%)** |
+
+All three anchors re-checked on the new build:
+
+```
+538a01ea67932df3700293ec90255be0
+9df75ffe92613a3f028587a53f6e69da
+35abb48ddafd70f4e11bf3b063dbd7ba
+```
+
+The 100.4 s was measured with six `clock_gettime` calls per row in the loop (about 45 ns
+each), so part of it is probe overhead; the realised 7.0 s wall is the honest figure and it
+matches the arithmetic once that overhead is removed.
+
+Cumulative on this session's two accepted changes: 317.64 -> 297.19 s, **26.79 -> 28.64
+tok/s**, `FLASH_ATTN_EXT` 79.24 -> 66.45 s.

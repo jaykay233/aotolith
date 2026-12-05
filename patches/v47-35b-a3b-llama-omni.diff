@@ -1399,7 +1399,7 @@ index 0000000..cfc1ae0
 +
 +} // namespace spacemit_kernels::rvv
 diff --git a/ggml/src/ggml-cpu/vec.h b/ggml/src/ggml-cpu/vec.h
-index 5de9cb5..ec7b6c3 100644
+index 5de9cb5..935a36d 100644
 --- a/ggml/src/ggml-cpu/vec.h
 +++ b/ggml/src/ggml-cpu/vec.h
 @@ -124,7 +124,23 @@ inline static void ggml_vec_neg_f16 (const int n, ggml_fp16_t * y, const ggml_fp
@@ -1458,6 +1458,26 @@ index 5de9cb5..ec7b6c3 100644
  #if defined(GGML_SIMD) && defined(__ARM_FEATURE_SVE)
      const int sve_register_length = svcntb() * 8;
      const int ggml_f16_epr = sve_register_length / 16;
+@@ -1539,7 +1578,18 @@ inline static void ggml_vec_sum_bf16_ggf(const int n, float * s, const ggml_bf16
+ }
+ 
+ inline static void ggml_vec_max_f32(const int n, float * s, const float * x) {
+-#ifndef GGML_USE_ACCELERATE
++#if defined(__riscv_v_intrinsic)
++    // A maximum is order-independent for finite values, so a vector reduction produces
++    // the same bits as the scalar loop. See vec_max_rvv.py.
++    vfloat32m1_t vmax = __riscv_vfmv_v_f_f32m1(-INFINITY, 1);
++    for (int i = 0; i < n; ) {
++        const size_t       vl = __riscv_vsetvl_e32m4((size_t) (n - i));
++        const vfloat32m4_t v  = __riscv_vle32_v_f32m4(x + i, vl);
++        vmax = __riscv_vfredmax_vs_f32m4_f32m1(v, vmax, vl);
++        i += (int) vl;
++    }
++    *s = __riscv_vfmv_f_s_f32m1_f32(vmax);
++#elif !defined(GGML_USE_ACCELERATE)
+     float max = -INFINITY;
+     for (int i = 0; i < n; ++i) {
+         max = MAX(max, x[i]);
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
 index ebd4e34..72ddb3c 100644
 --- a/src/llama-model-loader.cpp
