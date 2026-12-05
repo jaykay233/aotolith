@@ -5516,7 +5516,7 @@ It also means the `kMoeSlotBankRamBaseline = 32` cap was never the constraint it
 lever it was hiding does not exist. The change is kept because the env var makes the question
 cheap to re-ask, but the default stays 32.
 
-## 67. The prefetch half of the lookahead path is wired but never reads
+## 67. The prefetch half of the lookahead path is off by default (corrected)
 
 The counters on a window-32 decode step, with the sub-timers from §65 in place:
 
@@ -5527,14 +5527,79 @@ pevsave=39 pevforced=0 pfcached=0 usedpf=0
 ```
 
 `pevsave=39` means the predictor is working: 39 per-token evictions were avoided by keeping
-predicted experts resident. But `pfread=0` and `pfpub=0` mean no bytes are ever prefetched. The
-code arms the next layer's expert list (`llama-moe-slot.cpp:2668`, `lookahead.arm(layer + 1,
-need_read)`) and the worker never reads.
+predicted experts resident. But every prefetch counter is zero, including `pfpredict`, which counts
+arms that were asked to predict without reading.
+
+That zero is the diagnosis, and it corrects the first reading of this result. `arm()`
+(`llama-moe-slot.cpp:352`) returns at its first guard when `enabled` is false, and `enabled` is set
+only from `LLAMA_MOE_LOOKAHEAD_PREFETCH` (`:186`), which is unset by default. So the prefetch is
+not broken or unwired - it is switched off, and `pfpredict=0` rather than `pfpredict>0` is what
+proves it never even got as far as the predict-only path. The predictor portion works regardless
+because `impl::process` stores the prediction for eviction use independently of the prefetch flag,
+which is why `pevsave` moves while nothing else does.
 
 That gap is the single largest remaining decode lever, because it is what would overlap the install
-with compute. Per token the two are nearly equal - install ~125 ms, everything else ~139 ms - so
+with compute, and the flag is the whole cost of testing it. Per token the two are nearly equal - install ~125 ms, everything else ~139 ms - so
 overlapping them turns 264 ms/token into max(125, 139) = 139 ms/token, i.e. 3.79 -> 7.2 tok/s, a
 1.9x, and it is numerically free because prefetching changes no arithmetic. Strictly, cross-layer
 overlap needs the prediction to be right, which is why `pevsave` being nonzero matters: the
 predictor produces usable lists. The read side just has to be switched on and measured for
 `pfhit` before claiming anything.
+
+## 68. Lookahead prefetch on: -13% decode, and the `hits=0` report is a counter gap
+
+§67 left one flag between the measurement and the claim. Setting it
+(`LLAMA_MOE_LOOKAHEAD_PREFETCH=1`, depth 8, everything else at the winning configuration) over
+two interleaved rounds against prefetch off:
+
+| round | off | depth 8 | depth 4 |
+|---|---|---|---|
+| 1 | 286.27 | 262.82 | 271.89 |
+| 2 | 303.87 | 251.89 | 266.43 |
+| **mean** | **295.1** | **257.4** | 269.2 |
+
+Depth 8 is 13% better than off (and is `n_expert_used`, so it reads exactly the next layer's
+predicted set); depth 4 is worth about half of that. Install time falls accordingly, from 215-221
+ms to 137 ms per token.
+
+**The report line says otherwise, and the report line is wrong.**
+`lookahead-prefetch: armed=382 hits=0 (0.0% of predictions)` would suggest nothing landed.
+`n_hits` is incremented only on the non-window path (`llama-moe-slot.cpp:2505`, inside
+`if (lookahead_step && !window_mode)`). In window mode the worker publishes straight into the
+target layer's window, so the main path finds the expert through `expert_to_slot` and counts it as
+an ordinary hit - which is why `pfpub` (worker output) is the counter that means anything here.
+
+Measured from the per-step fields instead, prefetch-off against depth 8:
+
+| | ms/token | miss/step | hit/step | hit share | pfpub |
+|---|---|---|---|---|---|
+| off | 303.87 | 107.1 | 212.9 | 66.5% | 0 |
+| depth 8 | 251.89 | 66.0 | 254.0 | **79.4%** | 597 |
+| depth 4 | 266.43 | 80.4 | 239.6 | 74.9% | 349 |
+
+So the prefetch does land and does get used: the hit share moves from 66.5% to 79.4% and 597 experts
+are published into windows over 15 steps. The work that went into it is real; only its self-report
+was blind in the mode that actually runs.
+
+**Anchors hold.** The standard and masked anchors are unchanged
+(`538a01ea67932df3700293ec90255be0`, `9df75ffe92613a3f028587a53f6e69da`). That is worth checking
+rather than assuming: a prefetched expert can take a slot the main path would otherwise have picked,
+and if any kernel's summation order depended on slot index the token stream would move. It does not.
+
+Standing decode state, all flags and no code:
+
+```
+-t 4  LLAMA_MOE_IO_THREADS=4  --moe-slot-bank 768
+LLAMA_MOE_DECODE_WINDOW=32  LLAMA_MOE_LOOKAHEAD_PREFETCH=1
+LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH=8
+```
+
+| move | ms/token | tok/s |
+|---|---|---|
+| §62 starting point | 471.7 | 2.12 |
+| + `-t 4`, io 4 (§64) | 263.9 | 3.79 |
+| + lookahead prefetch depth 8 (§68) | ~257 | ~3.9 |
+
+`pfskip=11-16` per run is the remaining loss: an arm is discarded when the previous prefetch has not
+finished, so the worker is already close to saturated. Deeper prefetch does not help for that
+reason, and cutting the skip means reading less per arm rather than reading more often.
