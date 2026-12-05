@@ -5813,3 +5813,65 @@ from §70 is the part that was measured independently:
 Route 1 is the only one with a concrete next step, and its first question is measurable: does a
 shared-scale four-row MoE path hold the three anchors. That is worth answering before writing any
 asm, because if it moves the 10k anchor the whole 2.6x is unavailable regardless of kernel quality.
+
+## 71. Real hyperparameters, corrected FA arithmetic, and the floor this implies
+
+The arithmetic in §27.5.1 treated attention as 297 GMAC. That number is wrong by an order of
+magnitude, and the mistake made FA look like a broken kernel. Read from the GGUF header rather than
+assumed:
+
+```
+qwen35moe.block_count                    = 40
+qwen35moe.embedding_length               = 2048
+qwen35moe.attention.head_count           = 16
+qwen35moe.attention.head_count_kv        = 2
+qwen35moe.attention.key_length           = 256
+qwen35moe.attention.value_length         = 256
+qwen35moe.expert_count                   = 256
+qwen35moe.expert_used_count              = 8
+qwen35moe.expert_feed_forward_length     = 512
+qwen35moe.expert_shared_feed_forward_length = 512
+qwen35moe.context_length                 = 262144
+```
+
+Ten of the forty layers are full attention, thirty are gated delta net. `stride0=1769472` from the
+slot manager is exactly `3 * 2048 * 512 * 0.5625` B, i.e. one expert is 1.69 MiB and the 17 GB
+expert file is `40 * 256 * 1.69 MiB`. Four expert touches per round at batch 1 - `320 * 1.69 MiB =
+541 MiB` - matches the §62 measurement.
+
+**FA MAC at 10k, causal:** `10 layers * 16 heads * (10000^2 / 2) * 256 * 2` for QK and PV
+`= 4.10 TMAC`. Not 297 GMAC. Against the measured 59.85 s that is **68.4 GMAC/s aggregate, 8.55 per
+core**.
+
+That is not an anomaly. The f32 `simd_gemm_nc` the tiled path uses costs 0.98 ms for
+`M=512, K=256, N=128 = 16.8 MMAC` (comment above the QK call), i.e. about 17 GMAC/s per core, and
+an f32 RVV m4 group is 128 lanes. FA at 8.55 GMAC/s/core is running at roughly half of what its own
+GEMM primitive delivers, so the op is split about evenly between GEMM and everything else (mask
+pack, K transpose, V widen, scale, softmax) - not dominated by a broken GEMM.
+
+The §70-era claim that FA is 26x worse per core than MoE was an artefact of the bad MAC count.
+MUL_MAT_ID is 8.57 TMAC in 68.2 s = 125.6 GMAC/s; FA is 4.10 TMAC in 59.9 s = 68.4 GMAC/s. FA is
+1.8x worse per MAC, not 26x.
+
+**Why this bounds the prefill target.** Attention is f32 by construction here: the anchor is a
+bit-exact greedy stream, and running QK/PV through IME2 int8 would move it, so FA's floor is its f32
+GEMM rate, not 747 GMAC/s.
+
+| op | now | floor | basis |
+|---|---|---|---|
+| `MUL_MAT` | 41.5 s | 41.5 s | already 289 GMAC/s, 38.7% of IME2 peak |
+| `MUL_MAT_ID` | 68.2 s | 29.6 s | same 289 GMAC/s rate; needs the shared-scale four-row MoE path (§70.1) |
+| `GATED_DELTA_NET` | 62.5 s | 62.5 s | pinned: 8-row batching neutral, LMUL=4 1.53x but not bit-exact (§gdn-done) |
+| `FLASH_ATTN_EXT` | 59.9 s | ~30 s | f32 GEMM ceiling; the other ~30 s is non-GEMM overhead |
+| everything else | ~64 s | ~64 s | unchanged |
+
+Floor `41.5 + 29.6 + 62.5 + 30 + 64 = 227.6 s`, i.e. **44 tok/s at 10k**. Even taking the FA
+overhead to zero and every int8 op to the dense `MUL_MAT` rate, the sum is ~180 s = 55 tok/s.
+
+So the stated prefill target of 200 tok/s is about 4x beyond what this board reaches once attention
+is pinned to f32 and GDN to its bit-exact path. That is worth stating plainly rather than continuing
+to chase it op by op: the §ceiling figure of 27.9 s assumed the whole graph on IME2 at peak, and
+attention cannot go there under the precision invariant.
+
+What remains real and reachable is the gap between 28.07 and ~44 tok/s: `MUL_MAT_ID` (42 s) and the
+FA non-GEMM overhead (~30 s). Both are worth doing on their own terms.
