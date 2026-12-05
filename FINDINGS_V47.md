@@ -5181,3 +5181,123 @@ ever exercised with a shared per-group scale.
 It follows that per-row MoE `m4` has to be a new pair (reference + asm) whose fp16 accumulation
 order reproduces `m1`'s per-row arithmetic, and that the two existing `m1`-and-`m4` conventions
 cannot be unified by a call-site change. The 2.6x is available; this is the actual price.
+
+## 61. DSpark measured at last, and why speculative decoding loses here
+
+The harness problem from §55 is now solved, and it had a definite cause worth recording because
+it silently invalidated every earlier speculative number.
+
+**Why `llama-cli` spun.** `tools/cli/cli.cpp:360` handles `--no-conversation` by printing
+`--no-conversation is not supported by llama-cli / please use llama-completion instead` and then
+*falling through* into the chat loop. The `-p` prompt is consumed by the first iteration, so from
+the second iteration `params.prompt` is empty, `-n` is exhausted, nothing is generated, and the
+loop prints `> ` as fast as it can. That is the 150-500 MB log. Feeding `/exit` on stdin does not
+fix it because linenoise needs a real terminal; a pty plus `/exit` does. `scripts/spec_sweep.sh`
+now does that and the runs exit in ~20 s with a clean log.
+
+**Baseline versus DSpark**, same binary, same prompt, `-n 32`, temperature 0:
+
+| arm | n-max | ms/token | tok/s |
+|---|---|---|---|
+| no draft | - | 303 | 3.3 |
+| draft | 2 | 588 | 1.7 |
+| draft | 4 | 667 | 1.5 |
+| draft | 8 | 1111 | 0.9 |
+
+Monotonically worse as n-max grows, which is the signature of drafts not being accepted.
+
+**The batch sequence says why directly.** Every arm's `[moe-ssd] prefill` lines after the prompt
+read:
+
+```
+no draft : [2, 2, 13, 4]
+n-max  2 : [2, 2, 13, 4] then [3, 2, 3, 2]
+n-max  4 : [2, 2, 13, 4] then [5, 2, 5, 2]
+n-max  8 : [2, 2, 13, 4] then [9, 2, 9, 2]
+```
+
+A verification batch of `K+1` tokens followed by a batch of 2, repeated, means each draft round of
+`K` tokens yields **one** accepted token. So the cost is `K+1` tokens of expert traffic and
+compute for 1 token of output. At K=8 that is the measured 0.9 tok/s.
+
+**The one thing speculation genuinely buys, which the same logs show.** Expert bytes do not scale
+linearly with batch size, because tokens in a batch share experts. From `scripts/spec_io.py`:
+
+| batch | tokens | unique/layer | MiB | MiB/token |
+|---|---|---|---|---|
+| 2 | 2 | 13 | 859 | 430 |
+| 13 | 13 | 50 | 3346 | 257 |
+| 2 | 2 | 12 | 837 | 418 |
+| 5 | 5 | 24 | 1586 | 317 |
+
+A 13-token batch costs 257 MiB/token against a 1-token batch's 541 MiB/token, so batching of that
+width would roughly halve decode traffic *if the drafts were accepted*. The mechanism is real; the
+draft model simply does not predict this target. Making speculation pay therefore needs a draft
+with genuine acceptance on this model, not more tuning of n-max.
+
+## 62. Corrected: decode is not weight-streaming bound, it is barrier and DRAM bound
+
+§55 concluded that decode was bound by streaming 540 MiB of experts per token off NVMe at 1.05
+GB/s, which caps it near 2 tok/s. The per-batch I/O figures contradict that: the same runs report
+4.3-9.3 GB/s of expert reads, well above the device ceiling, so those bytes are arriving from the
+page cache, not the SSD. 17 GB of experts against 16 GB of RAM does not fit, but 12.8 GB of it is
+resident, and the token's 8-experts-per-layer slice hits it.
+
+So the I/O is not the wall. The op profile is (`GGML_OP_PROFILE=1`, bank 384, no decode window,
+`-n 24`, eval 471.71 ms/token):
+
+| op | total ms | share | per token |
+|---|---|---|---|
+| (barrier) | 3911.0 | 33.5% | 170 ms |
+| MAP_CUSTOM1 | 2834.2 | 24.3% | 123 ms |
+| MUL_MAT | 2019.4 | 17.3% | 88 ms |
+| MUL_MAT_ID | 1680.9 | 14.4% | 73 ms |
+| GATED_DELTA_NET | 451.3 | 3.9% | 20 ms |
+| CONCAT | 165.1 | 1.4% | 7 ms |
+| everything else | ~440 | 3.8% | ~19 ms |
+
+`MAP_CUSTOM1` is the expert install. Its 2834 ms over 23 steps matches the 101-110 ms of
+`pread_wall` in the per-batch lines, at 540 MiB / 107 ms = 5.0 GB/s. The dense `MUL_MAT` at 88
+ms/token is the ~1.5 GB core model read at ~17 GB/s, i.e. already at DRAM speed.
+
+Two consequences, both changing what the next lever should be:
+
+1. **A third of decode is barrier time.** 3911 ms of the 11681 ms profile. Some of it is workers
+   waiting on the expert install, but 170 ms/token of pure synchronisation for ~40 MoE layers is
+   far above what a barrier should cost, so it is a candidate in its own right.
+2. **The install runs at half of DRAM speed and no thread count fixes it.** Sweeping
+   `LLAMA_MOE_IO_THREADS` over 3 / 6 / 9 leaves `pread_wall` at 109 / 101 / 101 ms and `par` at
+   1.7 / 2.2 / 2.2. Parallelism saturates near 2 with 320 independent 1.69 MB reads in flight, so
+   the limit is in how the reads are issued, not how many threads exist. Against 20.4 GB/s of
+   aggregate DRAM the 5.0 GB/s install is 4x below where it could be, worth ~86 ms/token.
+
+## 63. The decode window is worth 45%, and the slot bank is worth almost nothing
+
+`LLAMA_MOE_DECODE_WINDOW` changes residency; the bank size only decides how much RAM the bank
+takes away from the page cache that is already caching the experts. Both were swept on 23-token
+decodes:
+
+| bank | window | ms/token | tok/s | misses | pread sum |
+|---|---|---|---|---|---|
+| 1280 | 32 | 343.6 | 2.91 | 4268 | 8408 |
+| 1280 | 16 | 360.7 | 2.77 | 5298 | 7379 |
+| 768 | 32 | **325.8** | **3.07** | 4268 | 6569 |
+| 768 | 16 | 353.8 | 2.83 | 5298 | 6150 |
+| 384 | 32 | 336.5 | 2.97 | 4268 | 6928 |
+| 384 | 16 | 338.2 | 2.96 | 5298 | 5590 |
+| 384 | none | 471.7 | 2.12 | all | - |
+
+The miss counts are identical at bank 384, 768 and 1280 for a given window, so hit rate is set by
+the window alone (32 slots per layer is a 4-token horizon against 8 experts per layer) and the
+bank size only moves pread time by taking RAM away from the page cache. Bank 768 is the best of
+the three; larger is worse.
+
+The real step is window off to window 32: 471.7 to 325.8 ms/token, 2.12 to 3.07 tok/s, i.e. 45%.
+That number is only visible when the no-window profile run is put beside the sweep, which is why
+§55's bank/window discussion underestimated it. §55.6 already verified bit-exactness for these
+window settings, so this 45% is numerically free.
+
+Caveat recorded deliberately: total decode time on this board swings 320-523 ms between runs of
+identical work (see §42 on drift), while `pread_wall` and `par` stay within 1%. Only adjacent,
+repeated A/B comparisons carry meaning here; the thread-count sweep above is the example of a
+column that must not be read as an effect.
