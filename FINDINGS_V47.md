@@ -4203,3 +4203,84 @@ remaining 18.9% is mask packing, which was already vectorised in section 34. The
 largest item in the profile, `MUL_MAT_ID` at 68.2 s, is the one with a measured live
 alternative (the 4-row kernel at 47 vs 18 GMAC/s single-core) that is blocked on precision
 rather than on a bound.
+
+## 52. Why the 4-row MoE kernel loses precision, and what the format actually allows
+
+`MUL_MAT_ID` is the largest single item left in the 10k profile at 68.2 s of 396 s, and it
+is the only one with a measured live alternative: the 4-row kernel runs at 47 GMAC/s
+single-core against 18 for the 1-row kernel. Two things stood between that and the target:
+the prefill path never selects it, and when it is selected it does not reproduce the
+reference token stream.
+
+### 52.1 The selection gap
+
+For `block_q4_0` with `INTER_SIZE == 256`, `ime.cpp:272` picks `gemm_kernel_i8i4_hp` with
+`quantize_a_4row_i8_hp`. The 4-row packer is only called from `ime.cpp:375`:
+
+```c
+if (rows_tobe_handled == row_align && quantize_a_4row_i8 == nullptr) { ... }
+```
+
+so it needs a full group of `row_align` rows to be present in that task. The recorded
+`m4-gap` note is that prefill does not currently reach it.
+
+### 52.2 Where the numerics go
+
+`quantize_a_4row_i8_hp` (`rvv_kernels.cpp:2100`) reduces the four rows to a single maximum
+before choosing a scale:
+
+```c
+vfloat32m1_t v_max_abs = __riscv_vfmax_vv_f32m1(v_a0_abs, v_a1_abs, vl);
+v_max_abs              = __riscv_vfmax_vv_f32m1(v_max_abs, v_a2_abs, vl);
+v_max_abs              = __riscv_vfmax_vv_f32m1(v_max_abs, v_a3_abs, vl);
+float        max_abs_a = __riscv_vfmv_f_s_f32m1_f32(v_a_max);
+scale_temp[kk] = max_abs_a / ((1 << 7) - 1);
+```
+
+Every one of the four rows is then multiplied by `1.0f / scale_temp[kk]` and stored as
+int8 against that one scale, and `scale_a_ptr[0]` is the only slot written. The 1-row path
+(`rvv_kernels.cpp:1989`) does the same but per row, so the two disagree in exactly the case
+that matters: four rows of one token block whose magnitudes differ. The small rows are
+quantised coarsely, and the error does not cancel.
+
+This is not a slip in the optimised packer — it is the format's own definition.
+`quantize_a_nrow_i8_hp_ref` (`rvv_kernels.cpp:1740`), the scalar reference the vector
+version is checked against, computes the same shared maximum:
+
+```c
+for (size_t row = 0; row < MB_ROWS; row++) {
+    for (size_t bk = 0; bk < k_subblk_len; bk++) {
+        max_abs_a = std::max(max_abs_a, std::abs(a_ptr[row * count_k + k + bk + kk * k_subblk_len]));
+    }
+}
+scale_temp[kk] = max_abs_a / ((1 << 7) - 1);
+```
+
+and writes `scale_a_ptr[0]` and `scale_avg_ptr[0]` only.
+
+### 52.3 But the layout is per-row, so the fix is expressible
+
+The strides say the format has room for one scale per row, not one per group:
+
+```c
+int64_t a_subblk_stride     = q8_hp_blk_size(k_subblk_len, false, false) * MB_ROWS;  // 34 * 4 = 136
+int8_t * quant_a_blk        = a_subblk_base + sizeof(_Float16) * MB_ROWS;            // 4 fp16 slots
+_Float16 * scale_avg_ptr    = quant_a_ptr + a_nrow_block_stride - sizeof(_Float16) * MB_ROWS;
+scale_avg_ptr[0]            = scale_avg;                                            // 4 slots, 1 written
+```
+
+Each 32-element subblock reserves four `_Float16` scale slots before its four int8 rows, and
+each 256-element block reserves four `_Float16` block-scale slots at the end. Both are
+allocated per row and both are written only in slot 0.
+
+So per-row scales need no layout change and no different hardware kernel. What they need is:
+four `scale_temp` rows, four `scale_avg` values, four `scale_factor` values, four written
+`scale_a_ptr` slots, four written `scale_avg_ptr` slots, and per-row `rep_scale_a`. That is
+the `m4-perrow` task, and the earlier attempt that matched the standard and 131-word anchors
+but moved the 435-word one is not explained by the format — the format can carry it.
+
+Because `gemm_kernel_i8i4_hp` is the same kernel for the 1-row and 4-row calls, the
+K-accumulation structure does not change, so a correct per-row packer should be bit-identical
+to four 1-row calls by construction. That is what makes this worth finishing rather than
+falsifying: it is the one remaining lever with a measured 2.6x on the kernel, and its
+blocker is arithmetic this file already contains in per-row form thirty lines above.
