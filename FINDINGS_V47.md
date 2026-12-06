@@ -8474,3 +8474,36 @@ It is not the §95.6 hang: `spine_mem_pool_tcm_mem_wait` is `spine_tcm_mem_try_w
 1000 * 1000)`, a one-second timeout, so this path fails as `GGML_ABORT` rather than hanging. §95.6
 hung with all eight blocks held, which is a different signature and needs its own cause. The
 missing reset is still a bug to fix before TCM is switched on for anything.
+
+### 98.9 Accepted tokens per round is flat in draft length and in how predictable the text is
+
+`scripts/spec_probe_accept.sh` counts rounds and accepted tokens directly, with `-c 512 -n 128`
+so the window is in play. Four draft lengths on prose, then the highest-acceptance prompt
+available as a control:
+
+| arm | drafted | rounds | accepted | acc/round | accept_rate | tok/s |
+|---|---|---|---|---|---|---|
+| D=2 | 132 | 85 | 52 | **0.61** | 39.4% | 1.4 |
+| D=4 | 225 | 89 | 56 | **0.63** | 24.9% | 1.2 |
+| D=8 | 397 | 89 | 56 | **0.63** | 14.1% | 0.9 |
+| D=10 | 483 | 89 | 56 | **0.63** | 11.6% | 0.6 |
+| Paris, D=10 | 44 | 8 | 4 | **0.50** | 9.1% | 0.3 |
+
+Two things are flat, and both matter more than the throughput column.
+
+**Accepted tokens per round does not move.** 0.61, 0.63, 0.63, 0.63 across D=2 to D=10, and 483
+tokens drafted at D=10 buy 56 accepted -- the exact same 56 that 225 drafted at D=4 bought. All
+the extra draft work converts to nothing. That is a hard ceiling on the draft head's reach, and
+at a flat 0.63 it can never satisfy §98.4's `acc >= 1.7`. Throughput falls monotonically
+(1.4 -> 0.6 t/s) because cost grows while accepted tokens do not.
+
+**The most predictable prompt accepts worst.** "The capital of France is" is the single most
+constrained continuation in the test set, and it lands 0.50 acc/round at 9.1% -- below the
+counting sequence. A draft head that does better on open prose than on the most determined
+prompt is not failing to model the text; it is misaligned with this target's logits. That
+retires the last remaining hope for this mechanism: no prompt reordering, no acceptance tuning
+and no temperature work can help, because the ceiling is the draft, and it is the same 0.6
+everywhere.
+
+Combined with §98.8, the mechanism is closed for this target at every draft length: the round
+costs ~2.7x a baseline token and can only emit 1.63, where break-even needs 1.7.
