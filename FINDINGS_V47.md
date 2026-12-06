@@ -8408,3 +8408,69 @@ and `gemm_kernel_i8i4_hp_m4` broadcasts row 0's scale. `quantize_a_4row_i8_hp_pe
 in `rvv_kernels.cpp:2410` with no consuming kernel. That kernel is where MoE prefill's 166.8 s of
 `MUL_MAT_ID` gets its 4x, since `vmadotsu.hp` already has a 4-row A operand and MoE m1 wastes three
 quarters of it. Per-row scales are now permitted, so this is a live path rather than a reverted one.
+
+## 101. Where MoE prefill's 15.7 GMAC/s actually goes
+
+### 101.1 The dispatch we are on
+
+`ime.cpp:851` batches MoE rows through `moe_gemm_kernel_m2`, which is
+`moe_m2_gemm_kernel_i8i4` -- two rows per call -- with a `gemm_kernel` m1 call for a trailing
+odd row. So MoE is already two rows per invocation, not one, and the two rows are two distinct
+rows of the same expert (`cur_a`), each with its own already-quantized buffer at
+`quant_a_buffer + (i11 * nbw1 + i12 * nbw2)`. That is why m2 does not share the §96.5 scale
+problem: it never packs two rows into one A tile, it passes two pointers.
+
+### 101.2 Every two rows re-stream the expert's weight tile
+
+The inner call is
+
+```cpp
+moe_gemm_kernel_m2(b_blk_len, src_workspaces.data(), src0_cur, b_col_zp,
+                   dst_workspaces.data(), 1, src0_cur_end - src0_cur_start, b_k_blks, ne01);
+```
+
+`src0_cur` is the expert's whole weight tile and it is the same pointer for every pair of rows
+belonging to that expert. Nothing stages it. So producing `r` rows of one expert walks that
+expert's tile `r/2` times. A 2048x1792 Q4_0 tile is about 2.0 MB, and the shared L2 is 4 MB, so
+the repeats land in L2 rather than DRAM -- which is why the kernel is neither DRAM-crashing nor
+fast. The 15.7 GMAC/s in §95 is consistent with L2 re-stream bandwidth, not with the dot
+product: on its own the same instruction sustains 26 MAC/cycle (§100).
+
+The TCM branch at `ime.cpp:818` is the intended fix -- it copies `src0_cur` into the thread's TCM
+buffer once per expert -- and it is dead because TCM is off.
+
+### 101.3 Consequence: rows per call is a direct lever
+
+If the tile re-stream is what caps MoE, then rows per call is close to linear: m2 -> m4 halves
+the tile walks, m4 -> m8 halves again. That is a different argument from §96.5's, which chased
+m4 as an arithmetic-win and was rejected on precision. Getting m4 while keeping m2's precision
+means passing four row pointers and applying four scales, not packing four rows into one A tile
+with one shared scale. `quantize_a_4row_i8_hp_perrow` (`rvv_kernels.cpp:2410`) produces the
+per-row form; no kernel consumes it yet.
+
+This is unproven and cheap to falsify: measure prefill with `moe_gemm_kernel_m2` forced to
+nullptr (m1 baseline), then with m2, and check whether the ratio lands near 2. If it does, m4 is
+worth the kernel work; if it lands near 1, the cap is elsewhere.
+
+### 101.4 A real defect in the TCM thread state, though not §95.6's cause
+
+`clear_numa_thread_affinity_threaded` (`ime.cpp`) releases the thread's TCM block and then
+returns without clearing `tls_context.tcm_buffer` or resetting `tls_context.cpu_id` to -1:
+
+```cpp
+void ggml_backend_cpu_riscv64_spacemit_clear_numa_thread_affinity_threaded(int thread_n) {
+    if (tls_context.tcm_buffer != nullptr) {
+        auto rt = spine_mem_pool_tcm_mem_release(tls_context.cpu_id);
+        if (rt != 0) { GGML_ABORT("release tcm buffer failed for cpu_id: %d", tls_context.cpu_id); }
+    }
+}
+```
+
+So a second `set_numa_thread_affinity` on the same thread skips the `cpu_id == -1` acquire block,
+then calls `spine_mem_pool_tcm_mem_wait` on a block it no longer owns, because `tcm_buffer` is
+still set.
+
+It is not the §95.6 hang: `spine_mem_pool_tcm_mem_wait` is `spine_tcm_mem_try_wait(cpu_id,
+1000 * 1000)`, a one-second timeout, so this path fails as `GGML_ABORT` rather than hanging. §95.6
+hung with all eight blocks held, which is a different signature and needs its own cause. The
+missing reset is still a bug to fix before TCM is switched on for anything.
