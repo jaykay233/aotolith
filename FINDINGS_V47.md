@@ -8507,3 +8507,73 @@ everywhere.
 
 Combined with §98.8, the mechanism is closed for this target at every draft length: the round
 costs ~2.7x a baseline token and can only emit 1.63, where break-even needs 1.7.
+
+## 102. TCM is available on this board and is 12x slower than not using it
+
+### 102.1 The block exhaustion was our own leaked processes
+
+`spacemit-tcm-smi -i` shows `backend=v2 runtime=available fake=no block_size=393216 block_num=8`,
+so TCM is real hardware (not the fake backend) and there are exactly 8 blocks. Every run that
+aborted with `wait tcm buffer failed for cpu_id: N` was preceded by `available_blocks=0/8`, with
+all eight blocks owned by PIDs already dead:
+
+```
+ID STATE SIZE    CPU_MASK PID
+0  busy  393216  0x300    2359706   <- all dead, still accounted as busy
+...
+7  busy  393216  0xc000   2359822
+```
+
+Killing a process does not return its TCM block to the pool, so a few interrupted benchmark runs
+leak the whole device. From then on every new process finds zero blocks and aborts at bind time.
+`spacemit-tcm-smi -c` force-released `8/8 blocks` and the pool came back to `available_blocks=8/8`.
+
+This corrects §101.4's guess. The missing reset in `clear_numa_thread_affinity_threaded` is real
+and is fixed (releasing now clears `tcm_buffer`, `tcm_buffer_size` and `cpu_id`), but it is not
+what caused the aborts: the aborts were pool exhaustion, before any thread reached the reset path.
+Every TCM measurement taken while the pool was exhausted is void.
+
+### 102.2 Clean A/B, one arm per run, pool reclaimed before each
+
+`SPACEMIT_DISABLE_TCM` toggles the path. Reclaim with `spacemit-tcm-smi -c` before each arm and
+confirm `available_blocks=8/8` and no other process holding a block. Configuration: real weights,
+`LLAMA_MOE_SKIP_READ=1` to isolate compute from expert I/O, `-c 2048 -b 512 -ub 512 -t 8`,
+541-token prompt, 24 generated tokens, greedy.
+
+| arm | prefill | decode |
+|---|---|---|
+| TCM off | **42.27 tok/s** (23.66 ms/tok) | **6.33 tok/s** (157.97 ms/tok) |
+| TCM on | did not finish in 200 s | - |
+
+The TCM-off arm completes the whole job in 12.80 + 3.63 = 16.4 s. The TCM-on arm had not produced
+a single line after 200 s, so it is at least 12x slower on identical work. During that run the
+process held all 8 blocks (`available_blocks=0/8`, its own PIDs), so it was not competing for a
+partial pool.
+
+### 102.3 Why the TCM path is slower, not faster
+
+The `MUL_MAT_ID` TCM branch in `ime.cpp` selects on
+
+```cpp
+valid_ep_count_t % nth == 0 && valid_ep_count_t == n_as && valid_act_count_t == n_as
+```
+
+i.e. it requires the number of valid experts to equal the number of activating rows, which is the
+one-row-per-expert shape. It is therefore not the branch taken for a 512-row prefill. What does
+change when TCM is on is the per-op staging in the plain `MUL_MAT` path: `ime.cpp:403` and `:433`
+copy the A rows, or the A row plus a B column block, into the thread's TCM block on every
+dispatch, and every dispatch also calls `spine_mem_pool_tcm_mem_wait`. A 384 KB block is a
+scratchpad, so prefill adds a full copy of the operands per op, in exchange for reads that would
+have been served from cache anyway.
+
+The PPT's 20.8% TCM gain came from reusing a weight block across an output tile inside one fused
+kernel, where the block is loaded once and consumed many times. Our code loads per dispatch and
+consumes once, which is the wrong side of the same trade. The TCM route as implemented is closed;
+reopening it means restructuring the call to hoist the weight into TCM once per expert per layer,
+which is the `valid_ep_count` loop, not the per-op staging site.
+
+### 102.4 The TCM pool needs an owner-death reaper
+
+Given 102.1, TCM cannot be used safely from benchmark scripts until blocks owned by dead PIDs are
+returned automatically. Until then every TCM experiment must start with `spacemit-tcm-smi -c` and
+verify `available_blocks=8/8`, or it will measure an aborted run as a hang.
