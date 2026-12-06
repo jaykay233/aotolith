@@ -7251,3 +7251,100 @@ Two consequences beyond the corrected table:
 Everything in 88.3 and 88.4 was measured solo and is unaffected. The 88.2 conclusion survives in
 corrected form: the IO thread count spans 2.2% and the plateau starts at two threads, so the
 install path neither limits prefill nor competes for issue slots.
+
+---
+
+## 89. The GDN residual was a cross-cluster artifact: the model is already faster than the benchmark
+
+89.0 Sections 84-88 kept a standing question. GDN measured 47.4 us/token-head in the model
+(85) and 21.5-22.7 us/token-head in a standalone loop bench, and the 1.9-2.1x ratio had only
+partial explanations: a 1.22x frequency factor from 86.3 and a contention factor from 86.2 that
+88.2 had already withdrawn. Roughly 1.4-1.5x stayed unattributed, and the previous plan was to
+hunt it.
+
+It is not there. The comparison was made across two different clusters with different vector
+widths, and measuring the loop on the model's own cluster shows the model is the faster of the
+two.
+
+### 89.1 How the A100 cluster became measurable
+
+Every standalone measurement in this document ran from an SSH shell, and those shells are
+confined to `Cpus_allowed_list: 0-7`, the X100 cluster. `sched_setaffinity` cannot widen the
+mask: setting 8-15 returns EINVAL from that context, which is why 86.3 concluded the bench could
+only measure X100.
+
+The backend does not use `sched_setaffinity` for this. `ime.cpp:1714` writes to a procfs node,
+`/proc/set_ai_thread`, which is a SpacemiT kernel hook that moves the calling thread onto the
+A100 cluster and switches it to AI mode. Reaching that node from a benchmark is enough:
+
+```c
+int fd = open("/proc/set_ai_thread", O_WRONLY);
+write(fd, "0", 1);   // thread lands on 8-15 and reports vlenb=128
+close(fd);
+```
+
+This also explains an observation that stood unexplained since 86.3: the model process has
+`Cpus_allowed_list: 8-15` even when launched from a 0-7 shell, because this hook is what binds
+it, not an affinity call.
+
+Measured vector width on each side, by `csrr vlenb`:
+
+| context | cpu | vlenb | RVV width |
+|---|---|---|---|
+| shell, unbound | 0-7 | 32 | 256 bit |
+| after set_ai_thread | 8-15 | 128 | 1024 bit |
+
+### 89.2 The loop on both clusters
+
+`gdn_stream_kq` with the bind added, 512 tokens x 4 heads:
+
+| cluster | threads | rivals | loops |
+|---|---|---|---|
+| X100 | 8 | 0 | 22.68 / 22.94 / 22.38 us |
+| X100 | 8 | 4 | 24.96 / 23.86 / 25.66 us |
+| X100 | 1 | 0 | 20.96 us |
+| A100 | 8 | 0 | 68.08 / 67.01 / 67.36 us |
+| A100 | 8 | 4 | 109.49 us |
+| A100 | 1 | 0 | 54.60 us |
+
+Three facts follow, and they replace three earlier conclusions:
+
+- The X100/A100 ratio for this loop is **2.97x** at eight threads and **2.60x** at one, not the
+  **1.22x** that 86.3 inferred from the clock ratio 2.2/1.8 GHz. The difference is not clock but
+  vector width: A100 runs this f32 dot pattern at vlenb=128 and is much slower per element than
+  X100 at vlenb=32, by 2.6x even with a single thread and no contention.
+- Contention costs **1.09x** on X100 and **1.61x** on A100. That is why 86.2's single 1.70x
+  number fits neither cluster's clean behaviour: it is an A100-like ratio recorded against an
+  X100-like absolute value, so its provenance cannot be recovered and it should not be reused.
+  Nothing depends on it any more.
+- **The model's 47.4 us is faster than the 67.5 us the naive bench needs on the same cluster**,
+  by 1.42x. The model's GDN path already beats the reference loop it was being compared against.
+
+### 89.3 What this closes
+
+85 accounted for the op as 8.17M token-heads x 47.4 us / 8 threads = 48.4 s against 50.5 s
+measured, 4% over, and that accounting never needed a residual. The 1.9x that looked like a
+residual was the X100 bench divided by the A100 model: 47.4 / 22.7 = 2.09, versus 47.4 / 67.5 =
+0.70 on matched hardware. The correct reading of 85 was that GDN is adequately accounted for, and
+the apparent gap was an artifact of the only comparison available at the time.
+
+This retires the open question recorded at the end of 88.2. It also means the plan to recover
+17 s from a GDN inefficiency would have found nothing: there is no inefficiency, and the op is
+already better than its reference implementation.
+
+The remaining facts about GDN stand and are now better founded:
+
+- 91% of its time is the three row loops and the pair-dot of 84 took the op from 62.5 to 50.5 s
+  at bit-exact precision.
+- Its 0.125 MAC/byte means it is a state-traffic op, and on A100 that traffic is served at the
+  only rate the 1024-bit vector mode offers.
+- There is no cluster escape: 87 showed X100/IME1 changes the accumulation result, and 89.2 now
+  shows X100 is 2.6x faster for this loop, so the accuracy invariant is also what makes GDN cost
+  50.5 s rather than ~19 s. That is the concrete price of the invariant, measured.
+
+### 89.4 Method note for later sections
+
+Any loop-level benchmark in this work is only meaningful if it reports which cluster and which
+vlenb it ran at. The two differ by 3x on the same source, which is larger than every optimization
+this document has recorded for GDN. Benchmarks should print `sched_getcpu()` and `csrr vlenb`
+in their header line.
