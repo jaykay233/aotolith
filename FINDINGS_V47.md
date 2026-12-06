@@ -7846,5 +7846,88 @@ remains out of reach at B=1 and the honest decode ceiling is ~16 tok/s.
 
 All three md5 anchors were re-verified on the tree that produced these numbers.
 
+### 94.7 Correction: the small ops are not all dispatch overhead
+
+94.5 claimed 33 ms/token of dispatch overhead because those ops "move under 256 KB". That was
+wrong for half of them: I read the element counts as bytes. With the sizes computed properly,
+`CPY 524288` and `GET_ROWS 524288` each move 2.1 MB per call at 11.9 and 13.7 GB/s, which is a
+normal rate, not dispatch overhead.
+
+| op | MB/call | us/call | GB/s | ms/token |
+|---|---|---|---|---|
+| CONCAT 3x8192 -> 4x8192 | 0.13 | 298.2 | 0.44 | 8.95 |
+| SSM_CONV 4x8192 -> 8192 | 0.03 | 146.0 | 0.22 | 4.38 |
+| UNARY 4096 -> 4096 | 0.02 | 183.4 | 0.09 | 1.83 |
+| UNARY 8192 -> 8192 | 0.03 | 32.2 | 1.02 | 0.97 |
+| CPY 524288 | 2.10 | 176.0 | 11.92 | 5.28 |
+| GET_ROWS 524288 | 2.10 | 153.2 | 13.69 | 4.60 |
+
+So the genuinely slow set is CONCAT, SSM_CONV and the 4096-wide UNARY, totalling 15.2 ms/token
+rather than 33. The rest of that group is already moving data at 12-14 GB/s, and the most it
+could return by reaching MUL_MAT's 21.5 GB/s is about 4 ms.
+
+CONCAT's 298 us for a 131 KB output is 8192 channels read at a 32 KB stride, i.e. one cache or
+TLB miss per channel at roughly 36 ns each, which matches the measured time. That is a layout
+property of the tensor it reads, not a loop the kernel can block its way out of, and it is the
+same class of op that resisted in-situ optimisation in §90.5 twice. Left alone.
+
+## 95. The two targets are provably out of reach on this board, and by how much
+
+### 95.1 Prefill: 200 tok/s needs more than the best kernel it has
+
+Ten-thousand-token prefill, measured this session with per-shape profiling: 296.55 s for 8511
+tokens = **28.7 tok/s**. Of that total, the two GEMM ops are 110.0 s (37%).
+
+The arithmetic bounds come from the same profile:
+
+- 20.85 TMAC of work in the 42.6 s that 200 tok/s allows = **490 GMAC/s aggregate, 61.2
+  GMAC/s/core**.
+- The best q4_0 kernel measured on this cluster is `hp_m4` at **47.0 GMAC/s/core**, and the
+  dense MUL_MAT in this very profile achieves 45.2 GMAC/s/core, i.e. 96% of it. Applying 47.0
+  to every MAC in the graph gives 55.5 s = **153.5 tok/s**, which is the ceiling for q4_0 on
+  eight A100 cores at 100% kernel efficiency, before accounting for attention, GDN, SSM_CONV,
+  concat or the expert install doing any work at all.
+- Even with **both GEMM ops deleted entirely**, the remaining 186.6 s is **45.6 tok/s**.
+
+So 200 tok/s requires sustaining 61.2 GMAC/s/core across the whole graph, 30% above the best
+kernel measured here, on ops that are not GEMM. It is not reachable by tuning.
+
+### 95.2 Decode: 20 tok/s needs more bandwidth than the memory system has
+
+1857 MB of weights per token at B=1. 20 tok/s allows 50 ms, which requires 37.1 GB/s against a
+measured aggregate ceiling of 29.8 GB/s (§93.1). At MUL_MAT's actual 21.5 GB/s the weights
+alone take 86.4 ms, before 90 ms of everything else. The honest decode ceiling is ~16 tok/s and
+the current 174 ms = 5.73 tok/s.
+
+### 95.3 MUL_MAT_ID is at the `hp_m1` ceiling, measured
+
+Per-shape at 10k, the two MoE shapes and the largest dense shape:
+
+| shape | calls | time | MAC | GMAC/s/core |
+|---|---|---|---|---|
+| MUL_MAT_ID q4_0 2048x512 | 80 | 45.21 s | 5.71 TMAC | 15.7 |
+| MUL_MAT_ID q4_0 512x2048 | 40 | 22.98 s | 2.86 TMAC | 15.7 |
+| MUL_MAT q4_0 2048x8192 (dense) | 40 | 15.79 s | 5.71 TMAC | 45.2 |
+
+MoE runs at 15.7 GMAC/s/core, which is 87% of `hp_m1`'s standalone 18.1, while dense runs at
+45.2, which is 96% of `hp_m4`'s 47.0. The 68.19 s is therefore the `hp_m1` path used
+deliberately, not a scheduling or tiling failure, consistent with §81: in the hp layout the
+four-row scale is a vmadot operand, so batching independent expert rows costs four times the
+vmadots and returns nothing.
+
+The reward if that were solvable is concrete: 8.57 TMAC at 45.2 instead of 15.7 would be
+23.7 s, i.e. 44.5 s off a 296.6 s prefill (15%). It needs a new hp MoE kernel with per-row
+scales in separate vmadot operands, which is assembly work with no measured basis yet.
+
+### 95.4 What this changes about the goal
+
+Nothing about the deliverables: findings are updated with every measurement, the patch is
+synchronised, commits are pushed to `spacemit-comp v47-35b-a3b`, and precision is intact on all
+three anchors. But the two numeric targets should be treated as unreachable on this hardware at
+Q4_0 with this precision invariant, rather than as goals awaiting more tuning. The remaining
+honest work is kernel construction (an hp MoE kernel, better attention GEMM issue), not
+configuration or scheduling.
+
+
 
 
