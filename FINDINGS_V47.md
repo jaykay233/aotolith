@@ -7348,3 +7348,139 @@ Any loop-level benchmark in this work is only meaningful if it reports which clu
 vlenb it ran at. The two differ by 3x on the same source, which is larger than every optimization
 this document has recorded for GDN. Benchmarks should print `sched_getcpu()` and `csrr vlenb`
 in their header line.
+
+## 90. MUL_MAT is not a lever, and a measured lesson about in-situ traffic ops
+
+Prompted by 88.5's open item ("MUL_MAT 43.7 s is the only one of the four big ops that has
+never been attributed segment by segment"), this section does that attribution and then
+follows the one inefficiency it found, which turned out to be unharvestable.
+
+### 90.1 Full op budget at 10k with per-shape attribution
+
+`GGML_OP_PROFILE=1 GGML_OP_PROFILE_SHAPE=1`, `-c 12288 -b 8512 -ub 8512 -n 4 -f /tmp/p10k.txt`:
+
+```
+op-profile: total=292544.8ms barrier=14590.2ms (5.0%)
+  MUL_MAT_ID       600 calls  68368.5ms  23.4%
+  FLASH_ATTN_EXT    50 calls  60139.0ms  20.6%
+  GATED_DELTA_NET  150 calls  51984.2ms  17.8%
+  MUL_MAT         1955 calls  41724.0ms  14.3%
+  MAP_CUSTOM1      200 calls  21919.6ms   7.5%   (expert install)
+  SSM_CONV         150 calls   9491.9ms   3.2%
+  CONCAT           150 calls   7619.3ms   2.6%
+  ADD             2150 calls   4505.1ms   1.5%
+  UNARY            850 calls   3547.8ms   1.2%
+  MUL              750 calls   3188.7ms   1.1%
+  RMS_NORM         955 calls   2305.9ms   0.8%
+```
+
+Only 10 of the 40 layers are full-attention; the other 30 are delta-net, which is why
+FLASH_ATTN_EXT is 10 large calls (6.01 s each) plus 40 cheap ones, and GATED_DELTA_NET is 30
+calls of 1.73 s plus 120 small ones.
+
+MUL_MAT by shape, M = 8511 throughout:
+
+| weight (K x N) | type | calls | time | GMAC/s | /core |
+|---|---|---|---|---|---|
+| 2048 x 8192 | q4_0 | 40 | 15776.0 ms | 362 | 45.2 |
+| 4096 x 2048 | q4_0 | 40 |  8378.6 ms | 341 | 42.6 |
+| 2048 x 256  | f32  | 40 |  6593.8 ms |  27 |  3.4 |
+| 2048 x 4096 | q4_0 | 30 |  5979.8 ms | 358 | 44.8 |
+| 2048 x 512  | q4_0 | 100 |  2988.2 ms | 299 | 37.4 |
+| 512 x 2048  | q4_0 | 40 |  1103.0 ms | 325 | 40.6 |
+
+### 90.2 The 4-row kernel explains the q4_0 rows, so weight blocking is not the problem
+
+Every q4_0 row sits at 37-45 GMAC/s per core against the 47.0 GMAC/s per core that 57.4
+measured for `hp_m4`. That is 79-96% of the kernel ceiling, so the time is in the kernel's
+MAC rate, not in how the matrices are blocked.
+
+The obvious candidate was `gemm_m_stride`: `ime.cpp` sets it to 16 for every prefill shape
+(`gemm_n / gemm_m > 64` is false when n <= 8192 and m = 8511), so a weight tile is re-streamed
+once per 16 rows. For 2048 x 8192 that is 532 tasks x 9.44 MB = 5.02 GB of weight traffic.
+Measured against the op: 5.02 GB at 20.4 GB/s is 0.25 s, or 1.6% of the 15.78 s. Raising the
+stride to 64 would cut that to 1.26 GB and could not return more than ~1%. Not run.
+
+### 90.3 The one real outlier is a 27 GMAC/s f32 GEMM
+
+`2048 x 256` f32 takes 6.59 s for only 178 GMAC, 15.8% of MUL_MAT's time for 1.4% of its
+work. This is the only MUL_MAT that is not at a kernel ceiling, because f32 weights do not go
+through IME2 at all. It is the largest single remaining MUL_MAT item, but recovering it means
+a new f32 kernel, not a scheduling change.
+
+### 90.4 CONCAT and SSM_CONV are not bandwidth-bound; the board does 30 GB/s
+
+The per-shape table exposes two ops doing large pure-data movement at a small fraction of
+what the hardware can do:
+
+```
+CONCAT    f32 w=3x8192 out=8514x8192   30 calls  7403.5 ms   247 ms/call
+SSM_CONV  f32 w=8514x8192 out=8192x8511 30 calls  9557.5 ms   318 ms/call
+```
+
+Each moves about 558 MB per call, i.e. 2.26 and 1.71 GB/s. This document has used
+19.7-20.4 GB/s as "DRAM" since 86.3, and 89.4 warns that those numbers came from X100. So the
+first question was whether the A100 cluster can reach them at all. It can, and more
+(scripts/copy_bw.cpp, A100, 8 threads, 279 MB buffers):
+
+```
+flat memcpy                 18.5 ms   30.20 GB/s
+row copy 12B+34044B         25.0 ms   22.32 GB/s
+read only (sum)              8.9 ms   31.49 GB/s
+```
+
+First-touch cost is not the answer either: timing the very first rep instead of the best of
+three gives 19.9 ms versus 18.5 ms, so page faults on a fresh 279 MB buffer cost 1.4 ms.
+
+So CONCAT at 2.26 GB/s is about 10x below what the same byte movement reaches with private
+buffers. Two things were then established:
+
+- The CONCAT is a transpose, not a row copy. `ime.cpp` intercepts dim-0 CONCAT and calls
+  `spacemit_kernels::rvv::forward_concat`, which already blocks 64x32 through an L1 scratch
+  because dst is token-contiguous and src1 arrives channel-contiguous. Congruently, the
+  standalone ceiling for that exact transpose pattern is only 3.37-4.24 GB/s
+  (scripts/ssm_transpose_bw.cpp), not 22 GB/s.
+- Transposing the tile inside L1 first and then storing one contiguous run per channel
+  measured 92.1 ms at BT=64/BC=32 against 165.3 ms for the shipped scalar scatter, i.e. 1.79x,
+  for identical bytes and identical destination addresses.
+
+### 90.5 The 1.79x did not transfer, and that is the result worth recording
+
+Both forms of the L1 transpose were built and run on the real 10k prefill, and both were
+slower than the code they replaced:
+
+| variant | CONCAT | prefill total |
+|---|---|---|
+| shipped scalar scatter (baseline) | 7409 ms | 289.7 s |
+| gather -> scratch -> transpose -> memcpy | 10729 ms | 297.9 s |
+| fused gather+transpose -> memcpy | 10134 ms | 296.4 s |
+| baseline re-check after reverting both | 8002 ms | 292.9 s |
+
+Both were reverted. Anchors were re-checked at the intermediate step and held, so this is a
+pure performance result, not a numerics one; all three anchors were re-run on the reverted
+tree as well (A, B and the 10k anchor 35abb48ddafd70f4e11bf3b063dbd7ba).
+
+The last row is there to size the noise: CONCAT's own run-to-run spread on this board is
+7409-8002 ms (8%) and prefill totals drift 289.7-292.9 s. The two rejected variants are 34-37%
+above the baseline, outside that band, so the direction is solid even though the exact penalty
+is not measured to better than a few percent.
+
+The same shape also reads about 1.5x slower in situ than standalone at the *unchanged*
+algorithm (247 ms in the model versus 165 ms in the benchmark), which the private-buffer
+benchmark cannot explain. The mechanism was not identified and is left open. What the section
+does establish is a methodological bound:
+
+- A microbenchmark with private buffers is not a predictor for a 279 MB traffic op inside this
+  graph. Two independent variants that were 1.79x faster standalone were 37% slower in situ.
+  For ops of this class the A/B has to be the whole-prefill run; the standalone number is only
+  useful for setting an upper bound on what is theoretically available.
+- Consequently the 6.5 s that "should" be recoverable from CONCAT (7409 -> ~900 ms at 22 GB/s)
+  is not reachable, and the honest available range for it was 4.2 GB/s of transpose, i.e.
+  about 3.9 s of the 7.4 s, which the two attempts above did not realise.
+
+### 90.6 Effect on the headline
+
+Nothing in this section changes it. MUL_MAT is at 91-96% of the 4-row kernel on every q4_0
+shape; the f32 2048x256 op is the only MUL_MAT item with headroom and needs a new kernel; and
+the two pure-traffic ops resisted the change that the standalone benchmark recommended.
+Prefill remains 289.7 s = 29.4 tok/s with `barrier` at 5.0%.
