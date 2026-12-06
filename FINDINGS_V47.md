@@ -6666,3 +6666,118 @@ So decode sits at ~250 ms/token cold-start (3.99 tok/s) and ~172.6 ms steady sta
 tok/s), and every knob that was left - IO threads, window width, prefetch depth - has now
 been measured to be at or past its best setting. The remaining 130 ms is the I/O that has to
 be overlapped with compute, and section 83.5 describes the two ways to do it.
+
+## 84. GDN's row walk was register-starved, not memory-bound: pairing two rows is worth 12 s
+
+`GATED_DELTA_NET` was the second largest item in the 10k pass at 62.5 s, but it covers only
+0.24 TMAC - 0.4% of the graph's arithmetic for 20.7% of its time, 3.9 GMAC/s aggregate
+against a measured f32 ceiling of 15 GMAC/s per core (section 82). That is a 30x gap
+between the arithmetic it does and the arithmetic the hardware can do, and nothing else in
+the pass had that much headroom left.
+
+### 84.1 The gap is register pressure, not bandwidth
+
+`ggml_compute_forward_gated_delta_net_one_chunk` walks the `S_v x S_v` state as three
+independent row loops per token: `delta[j] = dot(row j, k)`, `row j += delta[j] * k`, and
+`attn[j] = dot(row j, q)`. Each row is one `ggml_vec_dot_f32` call, and that function uses
+LMUL=8:
+
+```c
+int vl = __riscv_vsetvlmax_e32m8();          // 64 lanes at vlenb=32
+vfloat32m8_t vsum = ...0...;
+for (int i = 0; i < n; i += vl) {            // n=128 -> two dependent vfmacc
+    vsum = __riscv_vfmacc_vv_f32m8_tu(vsum, ax, ay, vl);
+}
+vs = __riscv_vfredusum_vs_f32m8_f32m1(vsum, vs, vl);
+```
+
+At `vlenb = 32` an m8 value occupies 8 of the 32 vector registers, so only four m8 values fit
+in the entire register file. A sum, an x and a y already consume three of them, so there is
+no room for a second independent accumulator and every row's `vfredusum` has to retire
+before the next row can begin. A standalone decomposition
+(`scripts/gdn_loop_bench.cpp`) put one hot 128-element dot at 104 cycles against ~45 ideal.
+
+The obvious competing explanation - that the model is slower than the standalone because
+eight threads contend for the 64 KB-per-head state - does not survive measurement:
+
+| `scripts/gdn_contention.cpp`, non-kda, 512 tokens | ns per token-head | GMAC/s |
+|---|---|---|
+| 1 thread, 1 head (64 KB) | 20 663 | 2.38 |
+| 1 thread, 2 heads (128 KB) | 20 448 | 2.40 |
+| 8 threads, 1 head each (512 KB) | 2 921 | 16.82 |
+| 8 threads, 2 heads each (1 MB) | 2 668 | **18.42** |
+
+Eight threads over distinct state buffers scale 7.7x. Working set has no effect at all:
+doubling heads per thread moves per-head cost by -1% at one thread and -9% at eight. The
+contention story is falsified, and the model's own 3.9 GMAC/s is not a bandwidth wall.
+
+### 84.2 Two rows share one y load and keep two reductions in flight
+
+At LMUL=8 the register file holds exactly four m8 values, so the largest legal widening is a
+pair: two accumulators, one shared y, and one x register reused for each row in turn.
+
+```c
+for (int i = 0; i < n; i += vlmax) {
+    const vfloat32m8_t yv = __riscv_vle32_v_f32m8(y + i, vl);   // loaded once for both rows
+    const vfloat32m8_t xa = __riscv_vle32_v_f32m8(x0 + i, vl);
+    const vfloat32m8_t xb = __riscv_vle32_v_f32m8(x1 + i, vl);
+    a0 = __riscv_vfmacc_vv_f32m8(a0, xa, yv, vl);               // independent chains
+    a1 = __riscv_vfmacc_vv_f32m8(a1, xb, yv, vl);
+}
+s0 = __riscv_vfredusum_vs_f32m8_f32m1(a0, s0, vlmax);
+s1 = __riscv_vfredusum_vs_f32m8_f32m1(a1, s1, vlmax);
+```
+
+This is admissible because the reduction is untouched. Each row still accumulates into its
+own m8 register, over `vl=max` chunks in ascending `i`, and is collapsed by a single
+`vfredusum` over the same lane count. Row `r` of a pair is therefore bit-identical to the
+single-row call on row `r`, which `scripts/gdn_pair_dot.cpp` asserts rather than assumes:
+
+| `scripts/gdn_pair_dot.cpp` | ns per row | |
+|---|---|---|
+| dot loop, 128 rows, separate calls | 57.7 | |
+| dot loop, 128 rows, paired | 38.2 | **1.51x** |
+| mad loop, 128 rows, separate calls | 34.9 | |
+| mad loop, 128 rows, paired | 36.1 | 0.97x (neutral) |
+| whole token-head row ops | 19.2 us -> 14.4 us | 1.34x |
+| self-check | dots **YES**, mads **YES** | bit-exact |
+
+The mad loop is left alone: it is store-bound, not latency-bound, so sharing the `k` load
+buys nothing and the pairing costs 3%.
+
+### 84.3 Measured in the model
+
+Only the two dot loops were changed. All three reference anchors hold:
+
+| 10k prefill, `-b 10240 -ub 10240`, `-t 8` | before | after |
+|---|---|---|
+| `GATED_DELTA_NET` | 62 492.9 ms | **50 475.1 ms** |
+| share of the pass | 20.7% | 16.5% |
+| whole prefill (canonical bench) | 296.27 s / 28.33 tok/s | **287.82 s / 29.57 tok/s** |
+| `538a01ea67932df3700293ec90255be0` | - | holds |
+| `9df75ffe92613a3f028587a53f6e69da` | - | holds |
+| `35abb48ddafd70f4e11bf3b063dbd7ba` | - | holds |
+
+-12.0 s on GDN, 8.4 s on the pass: the ratio is the predicted 1.34x applied to the row ops,
+with the untouched mad loop and decay pass absorbing the difference.
+
+### 84.4 The open 2.2x
+
+The same code run at the model's own shape does not cost what the model charges. Standalone,
+eight threads at one head each, kda decay on (`g->ne[0] == S_v`, 128 `expf` per token) and
+64 tokens per call:
+
+| `scripts/gdn_contention.cpp` at model shape | ns per token-head | GMAC/s |
+|---|---|---|
+| kda off, 512 tokens | 3 228 | 15.23 |
+| kda on, 512 tokens | 3 795 | 12.95 |
+| kda on, 64 tokens (the model's chunk) | 4 570 | 10.75 |
+| **the model itself, after this change** | **10 275** | **4.79** |
+
+So the kda `expf` path costs 18% and the short chunk another 4%, which accounts for a sixth of
+the distance; **2.2x is still unattributed**. Candidates not yet separated: the per-token
+`q/k/v/g/beta` strides (each token-head touches five 512 B slices at `nb[2]` spacing), the
+`attn` output walking `S_v * H` = 8 KB per token, and the state not being L1-resident when it
+arrives from a previous op rather than from a hot loop. Recovering it would take GDN to
+~23 s and the pass to ~270 s, so it remains the second largest known lever behind
+`MUL_MAT_ID`'s 69 s.
