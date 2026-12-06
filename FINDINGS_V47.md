@@ -8341,3 +8341,70 @@ With the two GEMMs already at 80.2 ms of the 172.7 ms token and the bandwidth fl
 deleting every non-GEMM op would still leave about 12.5 tok/s. Decode cannot reach 20 tok/s
 without reading fewer bytes. The levers are `lm_head` (417 MB, 22% of the stream) and the
 reduction of the dense 874 MB, not the barrier.
+
+## 100. The 47.0 GMAC/s "vector ceiling" was our implementation, not the hardware
+
+Source: `dual_ime_fp4_step1.pptx` (22 slides, 2025-12-05), a colleague's lab report on the same
+K3. Single core, A[128,2560] x B[2560,9728] = 3.188 GMAC.
+
+| configuration | ms | GMAC/s/core | MAC/cycle @1.8 GHz |
+|---|---|---|---|
+| Q4W8 G32 (their baseline) | 48.24 | 66.1 | 36.7 |
+| dual IME at G32 | 50.15 | 63.6 | 35.3 |
+| dual IME + G256 | 26.44 | 120.6 | 67.0 |
+| + TCM weight reuse | 20.71 | 153.9 | 85.5 |
+
+§95.1 concluded `hp_m4`'s 47.0 GMAC/s/core was the vector unit's physical peak, and that 200 tok/s
+needed 61.2 GMAC/s/core, therefore out of reach. Their baseline runs at 66.1 GMAC/s/core on the same
+instruction class, which is already above that "physical peak". So 47.0 was our kernel's rate, and
+the target sits 1.30x above our current rate rather than above the hardware. The G256 configuration
+leaves 2.5x of margin over what 200 tok/s requires.
+
+### 100.1 Where their 2.33x actually came from
+
+The slide breaks the gain down as an ordered ablation, and the ordering matters:
+
+| step | ms | delta | share of net gain |
+|---|---|---|---|
+| dual IME, still G32 | 50.15 | **-1.91** | **-6.95%** |
+| G32 -> G256 (80 -> 10 scale rounds) | 26.44 | +23.71 | **86.14%** |
+| TCM weight block reuse | 20.71 | +5.73 | 20.81% |
+
+Dual IME on its own is a regression. The win is coarsening the scale grouping: post-processing drops
+from 12.54 ms (25.0% of the GEMM) to 1.82 ms (8.9%). Two physical INT4 IME passes are what let a
+256-wide group stay accurate enough to be worth it -- dual IME is a precision enabler for G256, not
+a throughput feature.
+
+### 100.2 Our inner loop has the same shape
+
+`ime2_kernels.cpp`'s K loop issues 16 `vmadotsu.hp` against about 45 `vand` / `vsrl` / `vpack` /
+`vle8` / `vl4r` instructions. The dot products are 26% of the instruction stream. 47.0 GMAC/s
+divided by 66.1 is 0.71, and 0.26/0.37 is in the same place: we are issue-bound on weight regrouping,
+which is the exact thing G256 removes.
+
+Note the operand form: `vmadotsu.hp vd, vs2, vs1, vscale, idx, i8`. One instruction is a 4-row
+A tile by 32-column B tile dot with an fp16 scale and an 8-way accumulator index. So it is a vector
+dot with an integrated scale, not a separate matrix engine -- there is no second accelerator to
+unlock here, only the post-processing around this instruction.
+
+### 100.3 Precision position, decided
+
+Their accuracy table (same shape):
+
+| implementation | GMAC/s | RMSE vs fp32 | cosine |
+|---|---|---|---|
+| Q4W8 G32 | 57.8 | 0.08639 | 0.996283 |
+| INT4 dual IME G256 | 152.7 | **0.04440** | 0.999016 |
+| FP4 dual IME G256 | 152.4 | 0.06041 | 0.998178 |
+
+G256 with the residual path is *more* accurate than the G32 it replaces, not less. The user has
+scoped "keep precision" to "not worse than the reference", so G256 and per-row A scaling are in
+scope; only the md5 anchors decide whether a given change ships.
+
+### 100.4 Consequence for the two open items
+
+`hp_m4` was reverted in §96.5 because `quantize_a_4row_i8_hp` shares one fp16 scale across four rows
+and `gemm_kernel_i8i4_hp_m4` broadcasts row 0's scale. `quantize_a_4row_i8_hp_perrow` already exists
+in `rvv_kernels.cpp:2410` with no consuming kernel. That kernel is where MoE prefill's 166.8 s of
+`MUL_MAT_ID` gets its 4x, since `vmadotsu.hp` already has a 4-row A operand and MoE m1 wastes three
+quarters of it. Per-row scales are now permitted, so this is a live path rather than a reverted one.
