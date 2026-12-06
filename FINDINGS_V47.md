@@ -8292,3 +8292,52 @@ For speculation to win here it needs `acc >= 1.7` sustained. The draft delivers 
 so on the most predictable text available. The conclusion is not that the mechanism is
 unimplemented or mistuned, it is that this draft head does not predict this target well enough
 for the MoE traffic the verification batch costs.
+
+## 99. The barrier cost is imbalance, not spin policy
+
+### 99.1 Thread scaling saturates at four
+
+`-t 1` has no barrier at all, so it is the serial floor. Window 64 on, `-n 320`,
+`LLAMA_DECODE_THREAD_CAP=0` so the raw count is measured:
+
+| threads | ms/token | tok/s | speedup | step gain |
+|---|---|---|---|---|
+| 1 | 436.19 | 2.29 | 1.00x | - |
+| 2 | 236.75 | 4.22 | 1.84x | 1.84x |
+| 4 | 176.72 | 5.66 | 2.47x | 1.34x |
+| 6 | 173.65 | 5.76 | 2.51x | 1.03x |
+| 8 | 184.28 | 5.43 | 2.37x | 0.94x |
+
+Four threads already capture 98% of what six do, and eight is slower than six. That is the
+barrel effect the 17.7% libgomp share was pointing at: past four threads the token is waiting on
+the ops that do not parallelise, and the extra threads spend their time in the barrier. It also
+independently confirms §93's `DECODE_THREAD_CAP`: the default already runs at the flat part of
+this curve.
+
+### 99.2 Spin policy is not the lever
+
+`ggml_barrier` compiles to `#pragma omp barrier` because the build has `GGML_OPENMP=ON`
+(`ldd` shows libgomp linked), so libgomp's runtime knobs apply without a rebuild:
+
+| setting | ms/token |
+|---|---|
+| default (`OMP_WAIT_POLICY` unset) | 172.29 |
+| `OMP_WAIT_POLICY=passive` | 238.01 |
+| `GOMP_SPINCOUNT=100` | 236.60 |
+| `GOMP_SPINCOUNT=10000` | 192.10 |
+| `GOMP_SPINCOUNT=infinite` | 173.29 |
+
+The default is already at the optimum: sleeping (`passive`, or a short spin count) costs 37%, and
+spinning forever buys 0.6%. So the 17.7% libgomp share is threads **waiting for the slowest op**,
+not threads mis-spending their own cycles on a spin loop. No barrier setting recovers it; only
+removing the imbalance would, which is what §99.1 says the op mix does at four threads.
+
+This also corrects an earlier reading: §94's `MAP_CUSTOM2` and barrier shares are not "wasted
+cycles" that tuning removes. They are the cost of ops that do not scale to six ways.
+
+### 99.3 What this implies for the two targets
+
+With the two GEMMs already at 80.2 ms of the 172.7 ms token and the bandwidth floor at 62.3 ms,
+deleting every non-GEMM op would still leave about 12.5 tok/s. Decode cannot reach 20 tok/s
+without reading fewer bytes. The levers are `lm_head` (417 MB, 22% of the stream) and the
+reduction of the dense 874 MB, not the barrier.
