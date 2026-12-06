@@ -6962,14 +6962,31 @@ bandwidth of 19.7 GB/s (section 83) - were all measured on X100 cores at 2.2 GHz
 numbers were used to judge A100-resident code they are optimistic by up to 22%, so a kernel
 judged to be at 87% of its standalone ceiling may be closer to it, not further.
 
-### 86.4 Both clusters reproduce the anchor, so the assignment is not load-bearing
+### 86.4 The anchor is identical under all three affinity settings, which is weaker evidence
+### than it looks
 
-`-C ff` (X100) and `-C ff00` (A100) both produce `538a01ea67932df3700293ec90255be0` on the
-standard prompt, and live runs confirm the flag takes effect (`Cpus_allowed_list: 0-7` for
-`-C ff`). The clusters are numerically interchangeable, which is what makes moving the model
-onto the 2.2 GHz cores worth measuring rather than a correctness question. Section "two-cluster"
-falsified running `-t 16` across BOTH clusters, which is a different experiment: it tested
-mixing, not exclusive use of the faster one.
+Standard prompt, `-n 60`, three runs differing only in affinity:
+
+| affinity | md5 |
+|---|---|
+| default (inherited `8-15`) | `538a01ea67932df3700293ec90255be0` |
+| `-C ff` (0-7) | `538a01ea67932df3700293ec90255be0` |
+| `-C ff00` (8-15) | `538a01ea67932df3700293ec90255be0` |
+
+Identical, and that is worth having: it means the arithmetic does not depend on which cluster
+executes it, so moving the model onto the 2.2 GHz cores is a performance question rather than
+a correctness one.
+
+It is weaker than "both clusters were tested", for the reason 86.5 establishes. `-C ff` moves
+only 2 of 8 workers - the rest keep their inherited `8-15` - so that arm executed most of its
+work on the A100 cluster and a minority on the X100. What the three runs therefore prove is
+that a mixed execution produces the reference stream, not that an exclusively-X100 run does.
+The distinction matters precisely because a mixed run is the configuration that cannot be
+fast, so this cannot be cited as evidence that the fast cluster would be faster.
+
+Section "two-cluster" falsified running `-t 16` across BOTH clusters. That is consistent with
+86.5: it is the same defect - the pool has no mechanism to place a thread on a chosen cluster
+- and it explains why adding the idle cluster lost 11% instead of gaining.
 
 ### 86.5 `-C ff` does not confine the process, which is why mixing loses
 
@@ -7005,3 +7022,8 @@ the opposite of the model's `8-15`.
 The measurement is therefore left unresolved rather than reported as a win. What is
 established is the frequency difference (86.3) and that it makes the standalone benchmarks
 optimistic for code that runs on the model's cluster.
+
+The one prefill number that did complete in that A/B, on the default affinity, is 292.55 s for
+a full 8514-token run at `-n 4`. That is the whole invocation - model load and the four decode
+tokens included - not a clean prompt-eval measurement, so it is recorded as a sanity point and
+not compared against the 286.83 s of 85.5, which is prompt eval alone under the canonical bench.
