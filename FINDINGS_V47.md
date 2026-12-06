@@ -7733,4 +7733,118 @@ from TCM, and `use_tcm` gates only the TCM buffer pool. The kernel that path sel
 18.1 GMAC/s/core. So there is no dormant engine to unlock and TCM is not a prerequisite, which
 settles that lead as closed.
 
+## 94. Decode steady state is 174 ms, and the install was a warmup artifact
+
+### 94.1 The window warms up over ~200 tokens
+
+§92 profiled 95 tokens and §93 measured A/B over 96, and both treated the expert install as a
+standing per-token cost of ~50 ms. Running the same setup with `LLAMA_MOE_LOG_EVERY_STEP=1` for
+320 tokens shows the install decaying by more than an order of magnitude:
+
+| step | miss/token | install |
+|---|---|---|
+| #32 | 56 | 157.7 ms |
+| #64 | 14 | 46.8 ms |
+| #128 | 9 | 22.8 ms |
+| #256 | 4 | 6.8 ms |
+
+The per-layer decode window is an LRU over the 384 experts, so early tokens are filling it.
+At steady state the install is ~7 ms/token and `MAP_CUSTOM1`, which §92 reported as 40.1% of
+decode, is **0.81 ms/token (0.5%)**. Every decode number in §92 and §93 that was measured over
+~96 tokens includes this warmup and is therefore pessimistic.
+
+Steady state measured directly, `-c 512`, prompt of 8 tokens, 320 generated:
+
+    175.86 ms/token = 5.69 tok/s
+
+Not the 4.83 reported at the end of §93, which was a warmup average.
+
+### 94.2 Steady-state attribution, by differencing two whole-run profiles
+
+`GGML_OP_PROFILE` accumulates from process start, so one profile cannot separate warmup from
+steady state. Running the same setup at n=96 and n=320 and differencing gives the marginal cost
+of tokens 97..320, which is the steady state (`scripts/prof_diff.py`):
+
+| op | ms/token | calls/token | share |
+|---|---|---|---|
+| MUL_MAT | 59.32 | 430 | 38.6% |
+| MUL_MAT_ID | 23.68 | 120 | 15.4% |
+| MAP_CUSTOM2 | 20.82 | 39 | 13.5% |
+| GATED_DELTA_NET | 13.35 | 30 | 8.7% |
+| CONCAT | 8.84 | 30 | 5.8% |
+| CPY | 6.27 | 120 | 4.1% |
+| GET_ROWS | 4.73 | 162 | 3.1% |
+| SSM_CONV | 4.52 | 30 | 2.9% |
+| UNARY | 3.32 | 170 | 2.2% |
+| FLASH_ATTN_EXT | 2.81 | 10 | 1.8% |
+| ARGSORT | 1.99 | 79 | 1.3% |
+| MAP_CUSTOM1 (install) | 0.81 | 1 | 0.5% |
+| profiled sum | 153.77 | | |
+| barrier | 7.8 | | |
+| host (sampling, not in graph) | ~13 | | |
+
+### 94.3 The thread cap holds at steady state, slightly smaller
+
+§93's 221 -> 207 was measured inside the warmup zone, so it was re-run at n=320 with the cap
+made switchable (`LLAMA_DECODE_THREAD_CAP=0`), two reps each:
+
+| arm | ms/token | mean |
+|---|---|---|
+| 8 threads | 182.41 / 184.50 | 183.46 |
+| 6 threads (cap on) | 174.96 / 173.83 | **174.40** |
+| 4 threads | 177.64 / 178.99 | 178.32 |
+
+**-4.9% at steady state**, and 6 beats 4, so capping at 6 rather than lower is right. The cap is
+kept as shipped.
+
+### 94.4 The prefetch is net positive, and its cost is visible
+
+With the cap on, n=320, whole-run totals including warmup:
+
+| arm | ms/token | process MAP_CUSTOM1 | process MAP_CUSTOM2 |
+|---|---|---|---|
+| prefetch on | 175.39 | 2.6 s (399 calls) | 10.4 s (12441 calls) |
+| prefetch off | 186.85 | 17.7 s (12840 calls) | — |
+
+With the prefetch on, `process()` runs inside MAP_CUSTOM2 and the deferred install lands in
+MAP_CUSTOM1; with it off, everything is in MAP_CUSTOM1. Combined cost of slot resolution plus
+install is 13.0 s with the prefetch and 17.7 s without, i.e. **14.7 ms/token saved**, which
+matches the 11.5 ms/token measured end to end. So the prefetch earns its keep at steady state
+too, though the margin is now small because the install it hides is only ~7 ms.
+
+### 94.5 What is actually left: per-op dispatch on tiny tensors
+
+Grouping the steady-state budget by size rather than by op:
+
+| op | bytes moved | time/call | rate |
+|---|---|---|---|
+| CONCAT 3x8192 -> 4x8192 | 128 KB | 298 us | 0.43 GB/s |
+| CPY 128x128 -> 524288 | 64 KB | 176 us | 0.36 GB/s |
+| UNARY 4096x1 | 16 KB | 183 us | 0.09 GB/s |
+| SSM_CONV 4x8192 -> 8192 | 128 KB | 146 us | 0.88 GB/s |
+
+Every one of these moves under 256 KB and takes 150-300 us, so the cost is not the data. They
+total 32.75 ms/token, 19% of decode, plus 7.8 ms of barrier. A single-token pass dispatches
+about 400 such ops per token, and each pays thread wakeup plus a barrier, so the arithmetic is
+dispatch overhead rather than bandwidth.
+
+That is the only remaining structural target in decode that is not already at a measured wall:
+MUL_MAT is at 21.8 GB/s (91% of what 6 plain streams achieve, 73% of the 29.8 aggregate),
+MUL_MAT_ID at 23.9 GB/s (80%), the install is down to 7 ms, and GDN is bit-exactness-bound.
+Even collapsing all 33 ms of dispatch overhead would leave 141 ms = 7.1 tok/s, so 20 tok/s
+remains out of reach at B=1 and the honest decode ceiling is ~16 tok/s.
+
+### 94.6 Corrections to 92 and 93
+
+- 92.1's "MAP_CUSTOM1 40.1%" and "install is the largest item" are warmup artifacts; at steady
+  state the install is 0.5% and MUL_MAT leads at 38.6%.
+- 92.6's 235.4 -> 220 prefetch delta was measured in the warmup zone. At steady state the
+  prefetch is worth 11.5 ms/token (175.4 vs 186.9), not 15.4.
+- 93.2's 221 -> 207 thread-cap delta is 183.5 -> 174.4 at steady state.
+- The end-of-session decode figure is **174 ms/token = 5.73 tok/s**, measured at n=320 with the
+  thread cap and prefetch both on, not the 207 ms warmup average.
+
+All three md5 anchors were re-verified on the tree that produced these numbers.
+
+
 
