@@ -7107,3 +7107,97 @@ which is not exposed and is not something to engineer around.
 - The precision invariant has a concrete price: the only other engine available runs the same
   10k prefill in 282.45 s. It is not faster, so the invariant costs nothing at 10k - but it does
   forbid ever using IME1 to escape an IME2 limitation.
+
+---
+
+## 88. Prefill I/O overlap: the dry run says 17.6 s is exposed, and two knobs both fail to take it
+
+88.0 The GDN pairing of 84 left the op budget at
+MUL_MAT_ID 69.0 / FLASH_ATTN_EXT 65.9 / GATED_DELTA_NET 50.5 / MUL_MAT 43.7 s. None of the
+four moves without a new kernel, so this section went after the one line that is not an op at
+all: the expert install, MAP_CUSTOM1 21.8 s (7.1% of the pass).
+
+### 88.1 How much of the install is actually exposed
+
+Ran the 10k prefill with `LLAMA_MOE_SKIP_READ=1`, which keeps all the slot bookkeeping and
+removes the bytes:
+
+| arm | prompt eval | tok/s | bytes read |
+|---|---|---|---|
+| real (IO_THREADS=4) | 286.83 s | 29.67 | 22845.4 MiB |
+| dry, zero bytes | **269.26 s** | **31.61** | 0.0 MiB |
+
+So 17.57 s (6.1%) of the pass is I/O that does not overlap with compute, and 31.61 tok/s is the
+ceiling for any scheduling change that does not touch a kernel.
+
+### 88.2 IO thread count: 4 is the optimum, and it refutes the 86.2 extrapolation
+
+| LLAMA_MOE_IO_THREADS | prompt eval | tok/s | self-reported bytes |
+|---|---|---|---|
+| 2 | 332.80 s | 25.57 | 17863.9 MiB |
+| 4 | 286.83 s | 29.67 | 22845.4 MiB |
+| 8 | 286.24 s | 29.73 | 17863.9 MiB |
+
+Two threads cannot feed the drive, so exposure grows by 46 s. Eight threads are identical to
+four: the IO threads block in `preadv` and do not consume issue slots, which is why adding four
+more of them costs nothing.
+
+This last point matters beyond the table. 86.2 measured a 1.70x slowdown of the GDN row loops
+under four deliberately CPU-bound rival threads and attributed 76% of the model-vs-standalone
+gap to thread interference. The real install threads are not CPU-bound, so that mechanism does
+not describe the shipped run. The 86.3 frequency factor (1.22x) is then the only part of the gap
+that has a measured cause, and roughly 1.47x of the GDN residual remains unattributed rather
+than explained. That is recorded here as an open question, not as a solved one.
+
+### 88.3 Next-layer page-cache readahead: falsified
+
+Prefill has nothing for the lookahead predictor to do. A 8511-token ubatch routes to essentially
+every expert, so `llama-moe-slot.cpp:117`'s router-times-hidden prediction degenerates to "all of
+them", which is why the prefetcher is decode-only. The available idea is not prediction but
+distance: layer L spends about 7 s in GEMM while layer L+1's 432 MiB needs 0.46 s of drive, so
+starting the read one layer early should hide it.
+
+Implemented as an opt-in `LLAMA_MOE_PREFILL_READAHEAD=1` that issues
+`posix_fadvise(fd, pack_base, pack_bytes * n_expert, POSIX_FADV_WILLNEED)` for layer L+1 after
+layer L's install, letting the kernel do it with no extra thread, no extra buffer and no slot
+pressure. Patched and rebuilt on the board:
+
+| arm | prompt eval | tok/s |
+|---|---|---|
+| control (IO_THREADS=4) | 286.24 s | 29.73 |
+| + PREFILL_READAHEAD=1 | 289.13 s | 29.44 |
+
+1% slower, so the knob is reverted (`grep -c LLAMA_MOE_PREFILL_READAHEAD` is 0 and the tree is
+back to the 87 state; all three anchors re-verified afterwards: `538a01ea67932df3700293ec90255be0`,
+`9df75ffe92613a3f028587a53f6e69da`, `35abb48ddafd70f4e11bf3b063dbd7ba`, 10k at 287.37 s /
+29.62 tok/s).
+
+### 88.4 What the failure says
+
+The miss counts across the arms of 88.2 and 88.3 do not order with wall time:
+
+| IO threads | misses | MiB read | prompt eval |
+|---|---|---|---|
+| 4 | 13538 | 22845.4 | 286.83 s |
+| 8 | 10586 | 17863.9 | 286.24 s |
+| 4 + readahead | 10586 | 17863.9 | 289.13 s |
+
+Reading 28% more bytes costs nothing, and reading the same bytes 1% earlier costs 1%. Prefill is
+therefore not bound by read throughput in the way 88.1's 17.57 s delta suggests. The dry run's
+advantage is booked partly against costs that overlap does not remove: the kernel copying 18-21 GB
+into slots, the page faults behind it, and the drive's interrupt and scheduler activity landing
+on cores that are running compute. Read-ahead cannot move any of those, because they are a
+consequence of the install happening at all.
+
+The honest reading is that 88.1's 31.61 tok/s is not reachable by scheduling, and the remaining
+lever on this axis is to install less: the slot bank holds 64 experts per layer while a prefill
+layer routes to about 338 expert-slots, so the window thrashes within the layer regardless of how
+early the bytes arrive.
+
+### 88.5 Where that leaves the budget
+
+Prefill 287.4 s at 29.6 tok/s. The three numerically-free scheduling knobs of this section
+(IO thread count, read-ahead distance, and the decode-only lookahead prefetcher) are now all
+measured and none of them pays. What is left in the budget is kernel work in four ops that
+88.0 lists, every one of them either at a measured ceiling or blocked by the precision
+invariant.
