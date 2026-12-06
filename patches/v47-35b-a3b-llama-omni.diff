@@ -1687,7 +1687,7 @@ index ebd4e34..72ddb3c 100644
          /*.mem_size   =*/ ggml_tensor_overhead()*8,
          /*.mem_buffer =*/ NULL,
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index f896b83..c1edb72 100644
+index f896b83..8a3168a 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -859,24 +859,18 @@ static buft_list_t make_cpu_buft_list(const std::vector<llama_device> & devices,
@@ -1749,7 +1749,7 @@ index f896b83..c1edb72 100644
      // add the CPU buffer type
      for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
          ggml_backend_dev_t dev = ggml_backend_dev_get(i);
-@@ -1238,7 +1248,19 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
+@@ -1238,7 +1248,23 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
          }
          // Shared-bank RAM is bank x one layer. Cap it at the old bank=32-per-layer budget.
          const int32_t n_moe_layers = pimpl->moe_experts->layer_count();
@@ -1759,7 +1759,11 @@ index f896b83..c1edb72 100644
 +        // LLAMA_MOE_SLOT_BANK_CAP lifts it for experiments. Section 65 showed the
 +        // bank is not free cache, it relocates traffic from the page cache to the
 +        // device, so the right cap is a measurement rather than a constant.
-+        int32_t kMoeSlotBankRamBaseline = 32;
++        // 64, not 32: decode steady state at window 64 is 172.6 ms/token against
++        // 303.8 at 32 (FINDINGS_V47 74), and 40 * 64 * 1.69 MiB = 4.3 GiB is what
++        // that resident set costs. The guard exists to stop an accidental
++        // multi-gigabyte allocation, not to forbid a measured one.
++        int32_t kMoeSlotBankRamBaseline = 64;
 +        if (const char * cap_env = std::getenv("LLAMA_MOE_SLOT_BANK_CAP")) {
 +            const int32_t cap_val = (int32_t) std::atoi(cap_env);
 +            if (cap_val >= 32) {
@@ -1770,7 +1774,7 @@ index f896b83..c1edb72 100644
          if (n_moe_layers > 0 && params.moe_slot_bank > kMoeSlotBankRamBaseline * n_moe_layers) {
              throw std::runtime_error("MoE shared slot bank exceeds the bank=32-per-layer RAM budget");
          }
-@@ -1307,6 +1329,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -1307,6 +1333,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
      if (cpu_dev == nullptr) {
          throw std::runtime_error(format("%s: no CPU backend found", __func__));
      }
@@ -1785,7 +1789,7 @@ index f896b83..c1edb72 100644
  
      // calculate the split points
      bool all_zero = tensor_split == nullptr || std::all_of(tensor_split, tensor_split + n_devices(), [](float x) { return x == 0.0f; });
-@@ -1747,7 +1777,30 @@ ggml_tensor * llama_model_base::create_expert_tensor_from_manifest(llama_model_l
+@@ -1747,7 +1781,30 @@ ggml_tensor * llama_model_base::create_expert_tensor_from_manifest(llama_model_l
              __func__, tn.str().c_str()));
      }
  
@@ -1817,8 +1821,48 @@ index f896b83..c1edb72 100644
  }
  
  std::string llama_model::arch_name() const {
+@@ -2104,15 +2161,35 @@ int32_t llama_model::moe_decode_window() const {
+     if (!pimpl->moe_experts) {
+         return 0;
+     }
+-    const char * s = std::getenv("LLAMA_MOE_DECODE_WINDOW");
+-    if (!s || !*s) {
+-        return 0;                       // 未设置 = 关闭
+-    }
++    // MOE_WINDOW_DEFAULT_BEGIN
+     const int32_t n_moe = pimpl->moe_experts->layer_count();
+     if (n_moe <= 0) {
+         return 0;
+     }
+ 
++    const char * s = std::getenv("LLAMA_MOE_DECODE_WINDOW");
++    if (!s) {
++        // 未设置时默认尝试 64。FINDINGS_V47 74：稳态 decode 在窗口 32 是
++        // 303.8 ms/token，64 是 172.6，96 回退到 180.4（miss 更少但 pmgmt 更贵），
++        // 所以 64 是峰值。
++        //
++        // 但只在这个 bank 真的装得下时才开：窗口装不下会让每层分配失败，
++        // 那比不开更糟；装不到旧基线 32 的 bank 也保持关闭，避免把一个没测过的
++        // 小窗口设成新默认。
++        const int32_t fit  = params.moe_slot_bank / n_moe;
++        const int32_t want = std::min<int32_t>(64, fit);
++        if (want < 32) {
++            return 0;
++        }
++        LLAMA_LOG_INFO("%s: MoE decode window defaults to %d (bank %d / %d layers, 64 measured best)\n",
++                __func__, (int) want, (int) params.moe_slot_bank, (int) n_moe);
++        return want;
++    }
++    if (!*s) {
++        return 0;                       // 显式空串 = 关闭
++    }
++    // MOE_WINDOW_DEFAULT_END
++
+     int32_t want;
+     if (strcmp(s, "auto") == 0) {
+         want = params.moe_slot_bank / n_moe;
 diff --git a/src/llama-moe-slot.cpp b/src/llama-moe-slot.cpp
-index 28c7666..9b8b7cc 100644
+index 28c7666..f6a1e46 100644
 --- a/src/llama-moe-slot.cpp
 +++ b/src/llama-moe-slot.cpp
 @@ -568,6 +568,11 @@ struct llama_moe_slot_runtime::impl {
@@ -1845,7 +1889,36 @@ index 28c7666..9b8b7cc 100644
      uint64_t last_flush_idx = 0;
      // 预读诊断字段的增量基线，见 flush_ubatch。
      uint64_t last_arm_skipped = 0;
-@@ -1219,6 +1229,24 @@ struct llama_moe_slot_runtime::impl {
+@@ -1088,22 +1098,18 @@ struct llama_moe_slot_runtime::impl {
+     /// 而窗口只有 bank/40 个 slot，根本装不下。所以 prefill 必须保持「整块 bank + 逐层清空」，
+     /// decode 才切窗口 —— 两者是天然分离的阶段，在 `process()` 里按 `n_tokens == 1` 切换。
+     void resolve_decode_window() {
+-        const char * s = std::getenv("LLAMA_MOE_DECODE_WINDOW");
+-        if (!s || !*s) {
+-            moe_log("decode-cache: off（设 LLAMA_MOE_DECODE_WINDOW 开启，留空=按 bank 自动取最大）");
+-            return;
+-        }
++        // MOE_WINDOW_GATE_MARKER
++        // 宽度只认模型侧。模型加载时已按 `moe_decode_window()` 建好张量布局，
++        // 环境变量在那一侧解析过（含「未设置时按 bank 尝试 64」的默认）。
++        // 这里若再看一次环境变量，「未设置 = 用模型默认」就永远走不到 ——
++        // 那正是窗口 64 已经测出来之后仍然打印 off 的原因（FINDINGS_V47 74）。
+         if (!shared_bank) {
+             moe_log("decode-cache: off（仅共享 bank 模式支持按层窗口）");
+             return;
+         }
+-        // 窗口宽度以**模型侧**为唯一来源（`moe_decode_window()`）。
+-        // 模型加载时按它建了张量布局，运行时若自己另算一遍就会对不上 ——
+-        // 而且旧的上限（bank / 层数）属于共享张量方案，现在不再成立：
+-        // 每层有自己的张量，c 只受 RAM 和 ne[2] <= 1024 约束。
+         const int32_t want = model.moe_decode_window();
+         if (want < 1) {
+-            moe_log("decode-cache: off（模型侧未开启窗口）");
++            moe_log("decode-cache: off（模型侧未开启窗口；未设置时按 bank 尝试 64，装不下则关闭）");
+             return;
+         }
+         decode_window = want;
+@@ -1219,6 +1225,24 @@ struct llama_moe_slot_runtime::impl {
                  cur.n_tokens <= 1 ? n_decode_step : n_prefill_ubatch);
          }
          lookahead.report();
@@ -1870,7 +1943,7 @@ index 28c7666..9b8b7cc 100644
          if (miss_pos_steps > 0) {
              std::string s;
              for (int i = 0; i < 16; ++i) {
-@@ -1348,9 +1376,14 @@ struct llama_moe_slot_runtime::impl {
+@@ -1348,9 +1372,14 @@ struct llama_moe_slot_runtime::impl {
  #ifndef _WIN32
          std::lock_guard<std::mutex> lock(fd_mutex);
          for (const auto & kv : fds) {
@@ -1885,7 +1958,7 @@ index 28c7666..9b8b7cc 100644
          }
  #endif
          // 只在每个方向各打一次，避免长会话刷屏。
-@@ -1372,9 +1405,11 @@ struct llama_moe_slot_runtime::impl {
+@@ -1372,9 +1401,11 @@ struct llama_moe_slot_runtime::impl {
          const int fd = _open(path.c_str(), _O_RDONLY | _O_BINARY);
  #else
          const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -1897,7 +1970,7 @@ index 28c7666..9b8b7cc 100644
  #endif
          if (fd < 0) {
              throw std::runtime_error(format("failed to open MoE experts file '%s': %s", path.c_str(), std::strerror(errno)));
-@@ -1693,21 +1728,22 @@ struct llama_moe_slot_runtime::impl {
+@@ -1693,21 +1724,22 @@ struct llama_moe_slot_runtime::impl {
          // 单线程还有个副作用：pending 是按 expert id 升序构建的，而 experts 是
          // expert-major（offset = base + expert * stride），所以单线程等于**严格
          // 顺序读文件**，可能接近顺序读速率（实测比 4 线程的随机交织快）。
@@ -1927,7 +2000,7 @@ index 28c7666..9b8b7cc 100644
                          read_one(i);
                      }
                  });
-@@ -1776,6 +1812,17 @@ struct llama_moe_slot_runtime::impl {
+@@ -1776,6 +1808,17 @@ struct llama_moe_slot_runtime::impl {
          const uint64_t pred_read_now = lookahead.n_pred_read.load(std::memory_order_relaxed);
          const uint64_t pf_hits_now = lookahead.n_hits.load(std::memory_order_relaxed);
          const uint64_t pf_pub_now  = lookahead.n_pred_published.load(std::memory_order_relaxed);
@@ -1945,7 +2018,7 @@ index 28c7666..9b8b7cc 100644
          const uint64_t all_delta = all_now - last_io_bytes;
          const uint64_t calls_delta = calls_now - last_io_calls;
          const int64_t proc_delta = proc_now - last_process_ns;
-@@ -1807,6 +1854,7 @@ struct llama_moe_slot_runtime::impl {
+@@ -1807,6 +1850,7 @@ struct llama_moe_slot_runtime::impl {
          moe_log("%s #%llu tok=%d used=%d layers=%d unique/l=%.0f miss=%d hit=%d pack=%d/%d nth=%d "
                  "pread_wall=%.0fms pread_sum=%.0fms bytes=%.0fMiB par=%.2f io=%.0fMiB/s "
                  "readall=%.0fMiB calls=%llu realio=%.0fMiB/s span=%llu pmgmt=%.1fms "
@@ -1953,7 +2026,7 @@ index 28c7666..9b8b7cc 100644
                  "pfskip=%llu pfwait=%llu/%.1fms pfread=%llu pfpub=%llu pfhit=%llu pfpredict=%llu pevsave=%llu pevforced=%llu pfcached=%llu usedpf=%llu "
                  "runs=%d avg_run=%.1f max_run=%d zerocopy=%.0f%%",
              kind,
-@@ -1831,6 +1879,9 @@ struct llama_moe_slot_runtime::impl {
+@@ -1831,6 +1875,9 @@ struct llama_moe_slot_runtime::impl {
              wall_s > 0.0 ? (double) all_delta / (1024.0 * 1024.0) / wall_s : 0.0,
              (unsigned long long) span,
              ms_of(proc_delta),
@@ -1963,7 +2036,7 @@ index 28c7666..9b8b7cc 100644
              (unsigned long long) arm_skip_delta,
              (unsigned long long) wait_delta,
              ms_of(wait_ns_delta),
-@@ -2419,6 +2470,20 @@ void llama_moe_slot_runtime::process(
+@@ -2419,6 +2466,20 @@ void llama_moe_slot_runtime::process(
          requested[experts[i]] = 1;
      }
  
@@ -1984,7 +2057,7 @@ index 28c7666..9b8b7cc 100644
      if (pimpl->lookahead.enabled && !decode) {
          pimpl->lookahead.reset();
      }
-@@ -2586,6 +2651,13 @@ void llama_moe_slot_runtime::process(
+@@ -2586,6 +2647,13 @@ void llama_moe_slot_runtime::process(
      }
      pimpl->unique_sum.fetch_add(n_unique, std::memory_order_relaxed);
  
