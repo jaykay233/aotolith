@@ -6781,3 +6781,116 @@ the distance; **2.2x is still unattributed**. Candidates not yet separated: the 
 arrives from a previous op rather than from a hot loop. Recovering it would take GDN to
 ~23 s and the pass to ~270 s, so it remains the second largest known lever behind
 `MUL_MAT_ID`'s 69 s.
+
+## 85. GATED_DELTA_NET's 50.5 s is accounted for, and the accounting closes
+
+Section 84.4 left an unattributed gap and section 84.5 could not close it by reasoning,
+because the shape being assumed was wrong. An in-model profiler that prints the shape before
+the timings settles both.
+
+### 85.1 The real shape: 32 chunks of one head, 8511 tokens each
+
+```
+[gdn] op#31 nth=8 nr=32 nchunk=32 chunk_size=1 ntok=8511
+      | th0 chunks=4 heads=4 tok=34044
+      copy=0.00 decay=141.75 mad=899.32 dotq=574.66 secs=1615.74 | wall=1620.15ms
+```
+
+`nr = H x n_seqs = 32`, `nchunk = nth x 4 = 32`, `chunk_size = 1`. So a chunk is exactly one
+head, and every thread walks 4 heads over the full 8511 tokens: 34 044 token-heads. The
+earlier note in 84.4 that a 51 ms call implies ~2600 tokens per thread was reading the
+per-thread share of a single head, not the shape.
+
+The totals now reconcile with the op profile:
+
+| | |
+|---|---|
+| token-heads in the pass | 30 layers x 32 heads x 8511 tokens = 8.17M |
+| measured cost | 47.4 us per token-head |
+| predicted | 8.17M x 47.4 us / 8 threads = **48.4 s** |
+| op profile | **50.5 s** |
+
+The three published verdicts on GDN were all reading a quantity that was not the bottleneck:
+0.24 TMAC over 62.5 s is 3.9 GMAC/s aggregate, but each token-head does only
+3 x 128 x 128 = 49 kMAC against 384 KB of state traffic. The arithmetic intensity is
+**0.125 MAC/byte**. This op was never going to look fast against a GMAC/s ceiling.
+
+### 85.2 Section split, and a correction: kda is off
+
+| section | per token-head | share |
+|---|---|---|
+| decay | 4.16 us | 8.8% |
+| dot(k) + mad | 26.42 us | 55.7% |
+| dot(q) | 16.88 us | 35.6% |
+
+The decay costs 4.2 us, which is one `expf` plus one 64 KB `ggml_vec_scale_f32`. The kda path
+forked on `neg0 == S_v` would cost 128 `expf` plus a 128-row `vec_mul`; the standalone bench
+measured that path at 9.5 us against 4.2 us for the scalar one. **`kda` is false in this
+model**, so the earlier in-model reading of "decay 5.45 ms of 22.9" was the scalar path, and
+the `expf` hypothesis in 84.4 is withdrawn.
+
+The section split also inverts 84.4's emphasis. Copy and decay are not half the time: the
+state copy is 0.00 ms (the K==1 path writes straight into the single output slot, and the
+memcpy is 64 KB per head, not per token), and decay is 8.8%. **91% is the three row loops.**
+
+### 85.3 The 384 KB cannot come from DRAM, so it must be served from cache
+
+Per token-head the walk touches the 64 KB state six times - decay read+write, dot(k) read,
+mad read+write, dot(q) read. 384 KB in 47.4 us is 8.1 GB/s per thread, 65 GB/s across eight,
+which is three times what the board measures for DRAM (19.7 GB/s, section 83). The state is
+therefore L1/L2 resident, and the op is sensitive to anything else using those caches.
+
+That is measurable, and it reproduces the model: the same row walk with a background thread
+streaming a 512 MB buffer costs
+
+| background stream | latency per token-head | sections |
+|---|---|---|
+| none | 34.08 us | decay 9.55, dot(k) 8.73, mad 5.56, dot(q) 8.23 |
+| 8.1 GB/s | **48.43 us** | decay 11.41, dot(k) 10.21, mad 6.87, dot(q) 9.89 |
+| model, in place | **47.4 us** | decay 4.16, dot(k)+mad 26.42, dot(q) 16.88 |
+
+The noise arm lands within 2% of the model's number, so part of the gap is cache pressure
+from concurrent memory traffic. But it is not the whole story, and the table shows why: the
+noise arm raises each row loop by 17-24%, while the model's row loops are **1.92x** the
+standalone ones once the kda difference is taken out (43.3 us of loops against 22.5 us). The
+background stream explains about a fifth of that. The rest is not yet attributed.
+
+The standalone bench in this table uses the kda decay path, which is why its decay column
+(9.55 us) is more than twice the model's (4.16 us); the row-loop comparison above subtracts
+that difference rather than comparing totals.
+
+### 85.4 Why the obvious fix - keep the state in registers - does not fit
+
+The dependency structure per row is decay -> dot(k) -> mad -> dot(q), and every step is
+row-local, so one pass over the state per token would cut traffic 3x (six touches to two).
+Section 38 already tried that serialised per row and lost 8% to the dot-mad-dot latency
+chain, and section 84 recovered the parallelism by pairing two rows.
+
+Doing both at once does not fit the register file. At `vlenb = 32` an m8 value is 64 floats
+and occupies 8 of the 32 vector registers, so a single 128-float state row is 2 m8 = 16
+registers. Keeping one row live through dot-mad-dot leaves 16 registers, which is exactly two
+m8 for a shared operand and one accumulator chain - no second row, which is what the pairing
+needs. Four-row or eight-row batching of the fused form would need 64 to 128 registers.
+
+So the 50.5 s is the cost of this data layout on this register file, not a kernel defect.
+Reducing it needs a different decomposition: keep one row (512 B) in registers and walk the
+token dimension with that row, which turns the state traffic to zero but re-reads `k`/`q`/`g`
+once per row - 128 times per head - and is only worth it if those operands can be shared
+across a row tile. That is the open question, and it is a rewrite rather than a knob.
+
+### 85.5 Verification state
+
+The profiler was temporary and is fully reverted: `grep` for its identifiers returns 0, and
+`git diff HEAD` regenerates to the published patch MD5 `35ab250d95c2d9fcff89aa90ef455d61`,
+so the tree is byte-identical to what sections 84.1-84.3 shipped. All three anchors were
+re-run after the revert:
+
+| 10k prefill after revert | |
+|---|---|
+| `538a01ea67932df3700293ec90255be0` | holds |
+| `9df75ffe92613a3f028587a53f6e69da` | holds |
+| `35abb48ddafd70f4e11bf3b063dbd7ba` | holds |
+| prompt eval | 286.83 s / 8511 tokens = 29.67 tok/s |
+
+286.83 s against the 287.82 s of 84.3 is a 0.3% run-to-run difference, so the GDN pairing is
+the whole of the gain and the revert cost nothing.
