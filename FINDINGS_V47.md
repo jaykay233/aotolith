@@ -7150,6 +7150,11 @@ issued as single `preadv` calls, not a stream of small requests. Going from four
 costs nothing, which is the useful part: the IO threads block in `preadv` and do not consume
 issue slots, so the install path is nearly free in CPU terms.
 
+The thread count is also numerically inert: the 10k anchor at two threads returns
+`35abb48ddafd70f4e11bf3b063dbd7ba`, the same as at four. That is expected from the design - the
+reader reorders I/O, never the accumulation - but it is worth stating, because it means the
+thread count is a pure scheduling knob with no invariant attached.
+
 This last point matters beyond the table. 86.2 measured a 1.70x slowdown of the GDN row loops
 under four deliberately CPU-bound rival threads and attributed 76% of the model-vs-standalone
 gap to thread interference. The real install threads are not CPU-bound, so that mechanism does
