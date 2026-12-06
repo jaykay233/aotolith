@@ -6981,8 +6981,10 @@ It is weaker than "both clusters were tested", for the reason 86.5 establishes. 
 only 2 of 8 workers - the rest keep their inherited `8-15` - so that arm executed most of its
 work on the A100 cluster and a minority on the X100. What the three runs therefore prove is
 that a mixed execution produces the reference stream, not that an exclusively-X100 run does.
-The distinction matters precisely because a mixed run is the configuration that cannot be
-fast, so this cannot be cited as evidence that the fast cluster would be faster.
+
+Section 87 later tested an exclusively-X100 run with `SPACEMIT_PERFER_CORE_ARCH=5064`, which
+applies cleanly, and it does NOT reproduce the anchors. So the three matching hashes above are
+evidence that all three arms ran predominantly on A100, not that the clusters agree.
 
 Section "two-cluster" falsified running `-t 16` across BOTH clusters. That is consistent with
 86.5: it is the same defect - the pool has no mechanism to place a thread on a chosen cluster
@@ -7027,3 +7029,81 @@ The one prefill number that did complete in that A/B, on the default affinity, i
 a full 8514-token run at `-n 4`. That is the whole invocation - model load and the four decode
 tokens included - not a clean prompt-eval measurement, so it is recorded as a sanity point and
 not compared against the 286.83 s of 85.5, which is prompt eval alone under the canonical bench.
+
+## 87. The cluster question is closed: no speed to gain, and the fast path changes numerics
+
+Section 86.3 established that the model runs on A100 cores at 1800 MHz while every standalone
+bench ran on X100 cores at 2200 MHz, and 86.5 established that `-C ff` cannot confine the
+process. The remaining question was whether moving onto the faster-clocked cores pays. It does
+not, and the reason is worth recording because it looked like a 4.4x for one measurement.
+
+### 87.1 Why the A100 cluster is the default: the engine is fixed by the architecture
+
+`ime_env.cpp:260` selects the matrix engine from the preferred core's architecture id, not from
+availability:
+
+```c
+use_ime1 = perfer_core_arch_id == core_arch_a60 || perfer_core_arch_id == core_arch_x100;
+use_ime2 = perfer_core_arch_id == core_arch_a100;
+```
+
+There is no override that gives IME2 on X100 or IME1 on A100, and the default mask is built by
+scanning for `arch_head == 0xA`, i.e. the A100 cores. So A100 runs IME2, X100 runs IME1, and the
+reference token streams in this file were all produced by IME2.
+
+`SPACEMIT_PERFER_CORE_ARCH=5064` does override the selection (X100 is `0x5064`, A100 is `0xA064`),
+and it applies cleanly: `cpu_mask: ff`, `use_ime1: 1`, `use_ime2: 0`.
+
+### 87.2 A 4.4x that is an artifact of a 5-token prompt
+
+First measurement on X100, a 5-token prompt:
+
+| | A100 / IME2 | X100 / IME1 | ratio |
+|---|---|---|---|
+| prompt eval | 338.21 ms/token | **76.75 ms/token** | 4.4x |
+| decode | 389.36 ms/token | **196.57 ms/token** | 2.0x |
+
+That looks like the largest win in the file. It is not. The same comparison on the real 10k
+prompt, same flags, same binary:
+
+| 10k prefill | |
+|---|---|
+| A100 / IME2 (86.5) | 286.83 s = 29.67 tok/s |
+| X100 / IME1 | **282.45 s = 30.13 tok/s** |
+
+1.5% apart, which is inside the run-to-run spread this board shows. The 4.4x was a property of a
+5-token prompt - fixed per-call costs dominate at that size and the two engines amortise them
+differently - not of the engine. Measuring a 5-token prompt and extrapolating to 10k was the
+error, and it is worth recording as such: this file's prefill claims are all 10k-scale for a
+reason.
+
+### 87.3 And IME1 does not reproduce the reference streams
+
+The X100 arm was checked against the anchors before the 10k number was trusted:
+
+| anchor | reference | X100 / IME1 |
+|---|---|---|
+| standard `-n 60` | `538a01ea67932df3700293ec90255be0` | `24b74f02880f08d3fa07105269feff27` |
+| masked 435w | `9df75ffe92613a3f028587a53f6e69da` | `12a5faf04e19af30aa760c12da51cb61` |
+
+Both differ. So the two clusters are *not* numerically interchangeable after all, which revises
+86.4: the three affinity settings there all matched because all three executed predominantly on
+A100, exactly as 86.5 predicted. The one arm that genuinely moved work onto X100 shows that IME1
+and IME2 produce different accumulation results.
+
+This is consistent with what the engines are: separate hardware with its own reduction order.
+Making IME1 reproduce IME2 bit for bit would require reproducing IME2's internal accumulation,
+which is not exposed and is not something to engineer around.
+
+### 87.4 What this settles
+
+- There is no cluster win to collect: 1.5% at 10k, and the faster-clocked cluster changes the
+  numerics. The 1.22x frequency ratio of 86.3 is real but does not transfer, because the two
+  clusters' engines differ in cost per MAC by about the same factor in the opposite direction.
+- 86.3's methodology point stands and is now the only live consequence: the standalone ceilings
+  measured on X100 (15 GMAC/s f32, 18.1/47.0 GMAC/s hp_m1/hp_m4, 19.7 GB/s DRAM) are
+  X100-at-2.2-GHz numbers, so they are upper bounds when applied to the A100-resident model, not
+  equal estimates.
+- The precision invariant has a concrete price: the only other engine available runs the same
+  10k prefill in 282.45 s. It is not faster, so the invariant costs nothing at 10k - but it does
+  forbid ever using IME1 to escape an IME2 limitation.
