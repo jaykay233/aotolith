@@ -8103,3 +8103,43 @@ Both numeric targets remain out of reach for the reasons in §95: 200 tok/s need
 kernel that does not exist, and 20 tok/s decode needs 37.1 GB/s against a measured 29.8 GB/s
 ceiling. The improvement in this section is real and free, and it moves decode further along the
 part of the gap that was never hardware.
+
+## 97. Steady-state decode after the window fix
+
+Re-profiled with the window on (`GGML_OP_PROFILE=1` at `-n 96` and `-n 320`, differenced, so the
+warmup is subtracted and what is left is the marginal per-token cost):
+
+```
+total  96=21661ms  320=56654ms  delta=34994ms  -> 156.2 ms/token
+barrier                                         -> 8.4 ms/token
+
+op                 ms/token   calls/tok   share
+MUL_MAT               56.75       430.0   38.4%
+MUL_MAT_ID            23.44       120.0   15.9%
+MAP_CUSTOM2           17.75        39.0   12.0%
+GATED_DELTA_NET       14.37        30.0    9.7%
+CONCAT                 9.07        30.0    6.1%
+CPY                    5.82       120.0    3.9%
+GET_ROWS               4.78       162.0    3.2%
+SSM_CONV               4.53        30.0    3.1%
+UNARY                  3.36       170.0    2.3%
+FLASH_ATTN_EXT         2.81        10.0    1.9%
+ARGSORT                1.96        79.0    1.3%
+profiled sum         147.85 + 8.4 barrier = 156.2
+```
+
+Against §94, which was taken on the same code path but through the window env, the shape is
+similar and the total is lower. What changed is the interpretation of `MAP_CUSTOM2`: at 29 misses
+per token there is no longer a large prefetch wait inside it, so its 17.75 ms over 39 calls
+(0.46 ms each) is bookkeeping on the compute thread, not I/O. Expert reads are now ~29 x 1.77 MiB
+= 51 MB/token, which at page-cache speed is order 10 ms of the 156.
+
+The two GEMMs are at the bandwidth limit and should be left alone: `MUL_MAT` moves
+874 MB of dense weights plus the 417 MB `lm_head` in 56.75 ms (22.8 GB/s), `MUL_MAT_ID` moves
+566 MB of slot-resident experts in 23.44 ms (24.1 GB/s), both against the 29.8 GB/s aggregate
+ceiling of §93. The remaining 75 ms is all non-GEMM, and that is where the next work is:
+`MAP_CUSTOM2` (17.75), `GATED_DELTA_NET` (14.37), `CONCAT` (9.07), and the CPY/GET_ROWS/SSM_CONV/
+UNARY group (18.5).
+
+At 156.2 ms the bandwidth floor of 62.3 ms is still 2.5x away, but every millisecond of it is now
+in ops that are neither weight-streaming nor expert I/O.
