@@ -6632,3 +6632,37 @@ Two levers, both numerically free, together worth roughly 266 -> 136 ms:
 
 Thread tuning is exhausted: `LLAMA_MOE_IO_THREADS` 4 / 8 / 16 gives 3.76 / 4.00 / 3.97
 tok/s, and the installer uses `nth=7` regardless of the request.
+
+### 83.6 Prefetch tuning: depth 8 is the right point, and depth 32 silently breaks the cache
+
+The 130 ms of critical-path I/O invited two knobs, both measured with output hashes checked
+(speculative prefetch must never change the token stream):
+
+| config | miss/step | bytes | pread_wall | ms/token | tok/s | output |
+|---|---|---|---|---|---|---|
+| prefetch off | 60 | - | 171 ms | 267.3 | 3.74 | `4c4b4b3d` |
+| depth 8 (default) | 54 | 91 MiB | 156 ms | 250.5 | 3.99 | `4c4b4b3d` |
+| depth 16 | 45 | 76 MiB | 128 ms | 257.7 | 3.88 | `4c4b4b3d` |
+| depth 32 | 320 | 540 MiB | 192 ms | 528.8 | 1.89 | `4c4b4b3d` |
+
+Prefetch earns its bandwidth: turning it off costs 6.7%, even though only 14.5% of prefetched
+experts are used (`pfread=495`, `usedpf=72`). The wasted reads pay for themselves by pulling
+the useful ones off the critical path.
+
+Depth 16 is the interesting row, because it does exactly what the model of the problem
+predicted - misses fall 54 -> 45 and critical-path I/O falls 156 -> 128 ms - and the token
+time still gets slightly worse. The reason is visible in the same line: `pfskip` rises
+161 -> 407 and `pfread` 495 -> 1276, so three times as many speculative reads compete for the
+same 0.93 GB/s device. Trading cache misses for wasted bandwidth on a bandwidth-saturated
+resource is a wash.
+
+Depth 32 does not merely stop helping, it disables the decode cache: the startup line still
+reports `cache=64 + prefetch=8` and the run then shows `miss=320 hit=0`, every reference
+missing, 540 MiB/token. The prefetch depth no longer fits the slot accounting, so the window
+silently degrades to no cache at all. Anyone sweeping this variable should check that startup
+line rather than assuming the requested depth took effect.
+
+So decode sits at ~250 ms/token cold-start (3.99 tok/s) and ~172.6 ms steady state (5.49
+tok/s), and every knob that was left - IO threads, window width, prefetch depth - has now
+been measured to be at or past its best setting. The remaining 130 ms is the I/O that has to
+be overlapped with compute, and section 83.5 describes the two ways to do it.
