@@ -6498,3 +6498,137 @@ Those four are 78% of the prefill and every one of them is now measured against 
 ceiling it is already close to. The 200 tok/s target needs the whole graph at 747 GMAC/s
 (FINDINGS 57's ceiling note); the f32 ops cannot get there on RVV because 15 GMAC/s/core
 is the instruction latency wall, and they cannot move to IME2 without changing arithmetic.
+
+## 83. The decode roofline, measured: 130 ms of expert I/O with zero overlap
+
+Section 79 established that decode is weight-streaming bound. This pins the numbers on both
+resources and shows that decode > 20 tok/s is outside what the hardware can do at this
+quantisation, while also locating the one lever worth about 2x.
+
+### 83.1 Where a token's 266 ms goes
+
+One measured step at window 64 (63 decode steps, cold bank, `-c 4096 -n 64`), from the
+slot manager's own per-step line:
+
+| quantity | value |
+|---|---|
+| total | 265.9 ms/token (3.76 tok/s) |
+| `pread_wall` on the critical path | 156 ms |
+| expert misses | 54 of 320 references (16.9%) |
+| bytes read | 91 MiB/token (1.6875 MiB per expert) |
+| aggregate read rate | 583 MiB/s, installer-reported par 2.08 |
+
+Then the decisive separation, using the diagnostic the code already carries
+(`LLAMA_MOE_SKIP_READ=1` does all the bookkeeping but issues no reads, so output is garbage
+and timing is meaningful):
+
+| run | ms/token | tok/s |
+|---|---|---|
+| real reads | 265.9 | 3.76 |
+| no reads (`LLAMA_MOE_SKIP_READ=1`) | 135.8 | 7.37 |
+| difference | 130.1 | |
+
+So 130 of 266 ms is expert I/O, and 135.8 + 130.1 = 265.9 to within a rounding error: the
+I/O is fully serial with compute. There is no overlap at all, despite the lookahead
+prefetcher being armed (depth 8). Its counters explain why: `pfpredict=0`, `pfhit=0`,
+`pfskip=161`. The predictor produces no candidate ids, and a quarter of the arms it does
+issue are dropped because the previous read is unfinished.
+
+The reason a predictor is needed is structural: a layer's top-8 comes from its own router,
+and its MoE GEMM cannot start until those experts are in the bank. Layer L+1's router output
+does not exist until L's output does, so there is nothing to prefetch for L+1 at the time L
+installs. Prefetching L's own experts does not help because they are on the critical path by
+definition.
+
+### 83.2 The cache is not capacity-limited, so a bigger bank does nothing
+
+The obvious response to 17% misses is a bigger window. It does not work, and the measurement
+is unambiguous:
+
+| decode window | slots/layer | misses at step 32 | ms/token |
+|---|---|---|---|
+| 64 (default) | 72 | 54 | 265.9 |
+| 96 | 104 | 55 | 257.7 |
+| 128 | 136 | - | does not fit (8.6 GiB, `unable to allocate CPU_AllocOnly buffer`) |
+
+Fifty percent more cache changes the miss count by one. The misses are the cold tail of a
+Zipf distribution over 256 experts, not a working set that a larger window would capture.
+This is FINDINGS 65's conclusion - "the bank is not free cache, it relocates traffic from the
+page cache to the device" - now measured directly on the current per-layer implementation
+rather than inferred: 40 x 96 slots cost 6.3 GiB of RAM and bought 8 ms.
+
+Two gotchas found while setting this up, both of which silently produce a no-op experiment:
+
+- `--moe-slot-bank 5120` does **not** widen the decode window. The window comes from
+  `llama_model::moe_decode_window()` reading `LLAMA_MOE_DECODE_WINDOW`, and the slot manager
+  deliberately does not re-read the environment (`resolve_decode_window`, the
+  `MOE_WINDOW_GATE_MARKER` comment). Without that variable the run logs `cache=64` while
+  sitting on 5120 slots, and 4096 of them do nothing.
+- The RAM guard tests `moe_slot_bank <= LLAMA_MOE_SLOT_BANK_CAP * n_moe_layers`, so the cap
+  has to cover cache **plus** prefetch slots, not just the window width. Setting it to the
+  window gives `MoE shared slot bank exceeds the bank=32-per-layer RAM budget` for a bank
+  that is only 8 slots over.
+
+### 83.3 Both boards' ceilings, measured
+
+Expert reads, on the real files at real expert granularity, with a working set that exceeds
+page cache so the device is what is being measured (8.6 GiB across all 40 layers):
+
+| threads | MiB/s |
+|---|---|
+| 1 | 718 |
+| 2 | 684 |
+| 4 | 849 |
+| 8 | 931 |
+
+Concurrency buys 1.3x and then stops. **~0.93 GB/s is the drive.** The same access pattern
+against a 540 MiB working set that fits in page cache runs at 10.7 GiB/s on 4 threads, which
+is why cache hits are worth so much and also why a benchmark that accidentally fits in RAM
+reports numbers 15x too high.
+
+DRAM read bandwidth, 2 GiB buffer, `vlen`-independent:
+
+| threads | GB/s |
+|---|---|
+| 1 | 5.9 |
+| 2 | 11.1 |
+| 4 | 16.2 |
+| 8 | 19.7 |
+
+So the two resources are separate: expert misses come from the drive at 0.93 GB/s, dense
+weights come from DRAM at up to 19.7 GB/s, and in principle they overlap.
+
+### 83.4 What that bounds
+
+The non-expert half of the model is 1.49 GiB (`les-core-real.gguf`) and at B=1 every token
+streams all of it, because every matvec reads its whole weight matrix. Against the measured
+DRAM ceiling:
+
+- dense weights alone: 1.49 GiB / 19.7 GB/s = **81 ms**, i.e. **12.3 tok/s is the ceiling**
+  with zero expert I/O and zero non-GEMM compute;
+- expert misses alone: 91 MiB / 0.93 GB/s = **98 ms**;
+- with the two overlapped on their separate devices: max(81, 98) = 98 ms = **10.2 tok/s**;
+- with today's non-I/O compute, which is 135.8 ms: max(135.8, 130) = **7.4 tok/s**.
+
+Decode > 20 tok/s means 50 ms per token. Fifty milliseconds cannot hold 1.49 GiB of dense
+weights on a 19.7 GB/s memory system under any kernel: that would need 32 GB/s. The bound is
+arithmetic, not an optimisation shortfall, and it holds for any implementation that reads
+Q4_0 weights once per token at B=1.
+
+### 83.5 What is still worth doing
+
+Two levers, both numerically free, together worth roughly 266 -> 136 ms:
+
+1. **Overlap the 130 ms of I/O with the 136 ms of compute.** This is the whole 1.96x. It
+   needs a real predictor for the next layer's expert set (the current one produces zero
+   candidates), or a per-expert pipelined install so the MoE GEMM starts on the first expert
+   that lands instead of waiting for all eight. The second is more robust and needs a split
+   of `MUL_MAT_ID` across experts in the graph, since each expert's GEMM is independent and
+   adding results in a fixed order leaves the arithmetic unchanged.
+2. **Dense MUL_MAT toward the DRAM roofline.** 1.49 GiB in 59 ms implies 25 GB/s, which
+   exceeds the measured ceiling, so the profile share and the file size disagree somewhere.
+   Worth resolving before optimising: it may be that part of the dense stream is served from
+   page cache and the real bound is already reached.
+
+Thread tuning is exhausted: `LLAMA_MOE_IO_THREADS` 4 / 8 / 16 gives 3.76 / 4.00 / 3.97
+tok/s, and the installer uses `nth=7` regardless of the request.
