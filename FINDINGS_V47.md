@@ -6428,3 +6428,73 @@ kernel was even reached, and both are worth recording because they are easy to g
 The harness was discarded rather than left broken in the tree. When the four-pass kernel
 gets written it should be reintroduced together with a worker-thread registration call,
 because comparing against an anchor costs a five minute prefill per iteration.
+
+## 82. The f32 GEMM is latency-bound on accumulator chains, and the shipped shape is optimal
+
+FA, GDN and the f32 halves of the graph total about 122 s of the 300 s prefill, and the
+standing question was why the f32 GEMM ukernel reaches only ~10 GMAC/s/core when the
+integer `hp_m4` path reaches 47. The answer is not the instruction mix: it is that the
+loop is latency-bound and the RISC-V vector register file sets the number of chains.
+
+`scripts/gemm_sweep.cpp` measures every shape across the full M x K x N product, looping
+jj over N in vl steps exactly as `simd_gemm_impl` does with `KN = vlenb`. At vlenb 32,
+QK-shaped (M=512 K=256 N=128) and PV-shaped (M=512 K=128 N=256):
+
+| shape | QK GMAC/s | PV GMAC/s |
+|---|---|---|
+| LMUL=4 RM=1 | 2.4 | 2.2 |
+| LMUL=4 RM=2 | 4.8 | 4.4 |
+| LMUL=4 RM=3 | 7.0 | 6.4 |
+| LMUL=4 RM=4 | 9.3 | 8.4 |
+| LMUL=4 RM=5 | 11.2 | 10.2 |
+| LMUL=4 RM=6 | 13.3 | 12.2 |
+| LMUL=4 RM=7 (shipped) | 14.8 | 13.8 |
+| LMUL=2 RM=7 | 11.9 | 11.5 |
+| LMUL=2 RM=9 | 13.9 | 13.6 |
+| LMUL=2 RM=11 | 14.2 | 14.0 |
+| LMUL=2 RM=15 | 14.3 | 14.4 |
+
+Two things fall out. Throughput is linear in the number of accumulator chains - about
+2.1 GMAC/s per chain, and the ratio between RM=1 and RM=7 is 6.2x for a 4.2x rise in MAC
+per instruction - so the loop is waiting on `vfmacc` latency and each additional
+independent accumulator hides more of it. MAC per instruction moves only from 42.7 to
+59.7 over the same range and cannot explain the curve.
+
+Second, buying more chains by narrowing LMUL does not pay. LMUL=2 has 16 register groups
+instead of 8, so RM can reach 15 against LMUL=4's 7, but each chain carries half the
+lanes. The best LMUL=2 shape is 0.97x on QK and 1.04x on PV - neutral, which is the same
+result FINDINGS 57.4 got from the LMUL=8 direction (19.21 vs 19.20 tok/s) and now has an
+explanation rather than just a measurement. LMUL=8 is worse outright in the chain sweep
+because four groups is too few.
+
+So ~15 GMAC/s/core is the f32 ceiling here, and `GEMM_RM=7` at LMUL=4 sits on it. FA's
+measured 8.6 GMAC/s/core is 57% of that ceiling; the other 43% is softmax, mask scanning
+and K packing, not the GEMM. That bounds what is left in FA: even eliminating all
+non-GEMM work entirely would take it from 59.8 s to about 35 s, and no kernel reshape can
+do better than the 15 GMAC/s figure.
+
+### 82.1 A 110 GMAC/s measurement in this session was an artifact
+
+Worth recording because it would misdirect the next session. An earlier benchmark called
+the ukernel with `vl = 128` hard-coded while counting MACs over the whole N. The intrinsic
+clamps vl to vlmax, which is 32 f32 lanes for m4 at vlenb 32, so only a quarter of the
+columns were computed while a full N worth of MACs was divided by the time. That inflates
+throughput by N/vl and produced a 110 GMAC/s figure for a kernel that really runs at
+~15. The correct rule is the one the shipped code already follows: vl is `vlenb` and N is
+walked in vl steps, so `vlenb` (bytes) happens to equal the f32m4 lane count. Any
+microbenchmark that hard-codes either number is measuring something else.
+
+### 82.2 Where that leaves the four big ops
+
+`MUL_MAT_ID` 68.2 s: closed in section 81, the shared-scale four-row kernel is at 87% of
+what four `hp_m1` calls achieve.
+FA 59.8 s: at 57% of the f32 ceiling, with a ~25 s theoretical bound that requires
+attacking softmax/mask/packing rather than GEMM.
+GDN 62.3 s: bit-exact 8-row batching is neutral and LMUL=4 costs bit-exactness
+(FINDINGS 57), so the kernel is in the same latency-bound regime.
+`MUL_MAT` 41.5 s: 36 GMAC/s/core against 47 for `hp_m4`, so at most ~10 s.
+
+Those four are 78% of the prefill and every one of them is now measured against a kernel
+ceiling it is already close to. The 200 tok/s target needs the whole graph at 747 GMAC/s
+(FINDINGS 57's ceiling note); the f32 ops cannot get there on RVV because 15 GMAC/s/core
+is the instruction latency wall, and they cannot move to IME2 without changing arithmetic.
