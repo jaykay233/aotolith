@@ -8234,3 +8234,61 @@ remains right only when acceptance is known high for the request, which for a se
 means measuring it per request rather than passing a flag. Against the current 172.74 ms/token
 default, speculation now has to beat a baseline that is 1.76x faster than the one §61 measured,
 with the same acceptance — so the case for it is weaker than §61 already found, not stronger.
+
+### 98.6 The acceptance is a two-cycle oscillation, not a rate
+
+`LLAMA_SPEC_PROBE=1` prints `[spec] draft=<K> acc=<A>` per round. The sequence is not noisy,
+it is periodic, and the period is two rounds:
+
+```
+d2: draft=2 acc=0  draft=1 acc=1  draft=2 acc=0  draft=1 acc=1  ...   (every round)
+d4: draft=4 acc=0  draft=1 acc=1  draft=4 acc=0  draft=1 acc=1  ...   (every round)
+```
+
+| K | drafted/round | accepted/round | accept rate | tok/s |
+|---|---|---|---|---|
+| 2 | 1.55 | 0.61 | 39% | 1.4 |
+| 4 | 2.53 | 0.63 | 25% | 1.2 |
+| 8 | 4.40 | 0.49 | 11% | 0.8 |
+| 1 (baseline) | - | - | - | 3.2 |
+
+So the draft length is not being wasted by a bad policy that could be retuned: the policy is
+responding correctly to a draft that rejects every wide proposal. `acc=0` on a width-4 round
+shrinks to width 1, which accepts its single token and grows back to 4, which rejects again.
+The average of 0.6 accepts per round is the average of that oscillation.
+
+Reading the output text makes the case sharper: the prose prompt is the counting sequence
+"one two three four five six seven eight nine ten", i.e. the most predictable continuation
+obtainable, and the draft still cannot land a four-token proposal on it. This is not an
+acceptance-tuning problem.
+
+### 98.7 The draft cannot run standalone, which is why the round costs what it does
+
+```
+$ llama-cli -m dspark-real.gguf -p "One two three four five"
+E llama_init_from_model: failed to initialize the context: dflash requires ctx_other to be set
+E common_init_from_params: failed to create context with model 'dspark-real.gguf'
+```
+
+`dflash` is a head that consumes the target model's internal state, not a standalone model, so
+it cannot be timed in isolation and every draft step runs against the live 35B target context.
+The same condition explains the `[spec] failed to measure draft model memory: failed to create
+llama_context from model` line at the top of every speculative run: the memory probe builds a
+draft context on its own, and that is impossible by construction. The message is benign, but it
+had been read as evidence that the draft was misconfigured, which it is not.
+
+### 98.8 Why the amortisation does not reach the bill
+
+A speculative round emits `1 + acc` tokens and pays for `K+1` positions of the target plus `K`
+draft steps. Against the measured 172.74 ms/token default:
+
+- the amortisable component is the weight stream, which is the dense `MUL_MAT` 38% of a token;
+- the non-amortisable component is the MoE expert union, which grows `unique/l` 8 -> 25 and
+  moves 48 MB -> 270-460 MB per emitted token;
+- with `acc = 0.6` the round may cost at most `1.6x` a baseline token to break even, and it
+  measures about `2.7x`.
+
+For speculation to win here it needs `acc >= 1.7` sustained. The draft delivers 0.6, and does
+so on the most predictable text available. The conclusion is not that the mechanism is
+unimplemented or mistuned, it is that this draft head does not predict this target well enough
+for the MoE traffic the verification batch costs.
