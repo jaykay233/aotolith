@@ -6097,3 +6097,46 @@ The floor argument in §73 stands and the window work does not move it: 20 tok/s
 while the structural expert traffic alone was 111 MiB/token before and is 15 MiB/token now, and the
 remaining 167 ms is not expert reads. Getting further needs the dense-weight stream and the per-token
 barriers, not a bigger window.
+
+## 75. How much MoE numerical noise the anchors actually tolerate
+
+Everything left on the prefill table that is worth more than a few percent - the MoE four-row
+kernel (38 s, 10%) - changes the arithmetic of the MoE branch. §70.1 showed the only implementable
+four-row form is the one whose packer gives four rows a *shared* subblock scale, so the question is
+not "can it be built" but "how much MoE error can this model absorb before the reference stream
+moves". That had never been measured; it was assumed.
+
+`scripts/moe_out_jitter.py` injects a deterministic, per-element relative perturbation into the MoE
+output inside `forward_mul_mat_id`, sized larger than any real quantisation change, and the anchor
+hashes say whether the stream survives. Anchors on the current default (`--moe-slot-bank 2560`,
+window 64, prefetch depth 8):
+
+| jitter | standard `-n 60` | masked 435w |
+|---|---|---|
+| 0 (control) | `538a01ea` | `9df75ffe` |
+| 0.02% | `538a01ea` | `9df75ffe` |
+| 0.2% | `538a01ea` | `9df75ffe` |
+| 0.5% | - | `2913d8f9` |
+| 1% | `538a01ea` | `5128f330` |
+
+**The masked 435-word anchor is the sensitive one**, and it tolerates 0.2% of per-element MoE
+perturbation but not 0.5%. The standard prompt tolerates 1% - it is 60 tokens of a repetitive
+continuation and cannot be the only gate on a numerics change, which is consistent with §43.2 having
+caught a KV-tile change on the masked anchor alone.
+
+Two things follow, and they cut in opposite directions:
+
+- there is real headroom. 0.2% is a large per-element perturbation for an int8 activation
+  quantiser; sharing one int8 block scale across four rows of similar magnitude costs far less than
+  that on the *input* side, and most of it cancels in the 2048-term dot product.
+- the headroom is not free, and the masked anchor is the thing that spends it. Any change to the
+  MoE numerics has to be measured against `9df75ffe`, not `538a01ea`.
+
+What this does *not* establish: that the MoE four-row path stays under 0.2%. Quantifying the
+shared-scale error on real activations is a separate measurement - it is the same trade dense
+`MUL_MAT` already makes in prefill (§52.4), where the anchors hold with the shared packer in place,
+but MoE rows are tokens rather than channels and their magnitude spread is not bounded by anything
+that has been checked yet.
+
+So the 38 s remains conditional, and the condition is now a specific, bounded question rather than
+an unknown.
