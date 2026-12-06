@@ -6266,22 +6266,35 @@ prompt eval 300.15 s, 28.36 tok/s):
 | `ADD` / `MUL` / `UNARY` | 1500 | 11.0 s | 3.7% |
 | everything else | - | 3.5 s | 1.2% |
 
-`MUL_MAT_ID` is the largest, and it is not mostly GEMM. The installer reports for the same op:
+`MUL_MAT_ID` is the largest, and it is nearly all GEMM. The install is a *separate* op:
+`build_slot_ids_tensor` wires the expert fetch through `ggml_map_custom1(ctx, expert_ids,
+map_custom, ...)`, and `map_custom` calls `process()`, which does the fetch. That op is
+`MAP_CUSTOM1` at 19.6 s over 80 calls, and the installer's own timer inside it reads
+`inst=18268.9ms` - the two agree, so the read is accounted for once and not inside the 68.2 s.
+
+What is inside `MUL_MAT_ID` is 8511 tokens x 8 experts x 40 layers x 3 projections of 2048x512,
+which is 8.569 TMAC (§57.4) in 68.2 s wall:
 
 ```
-tok=8511 unique/l=237 miss=9467 hit=0 nth=6 bytes=15976MiB io=874MiB/s
-pread_wall=18269ms pmgmt=17950.6ms inst=18268.9ms
+8.569e12 / 68.2 = 125.6 GMAC/s aggregate
+8 cores x 18.1 GMAC/s (hp_m1) = 144.8
+                          -> 87% of what the single-row kernel can deliver
 ```
 
-18.3 s of the 68.2 s is waiting for the expert pool. The other ~50 s is `hp_m1` computing one row
-at a time - 8511 tokens x 8 experts x 40 layers x 16 column panels, at 17.1 us per row-panel.
+So the kernel is not being misused - it is at 87% of its own peak, and its own peak is the
+problem: `hp_m1` does one output row per pass over the B tile, and B is the operand that costs
+(the q4 tile is 512 B per subblock). Four rows per pass amortise that, which is the whole of the
+47.0 GMAC/s/core that `hp_m4` gets, i.e. 376 GMAC/s aggregate and 22.8 s for this op.
 
-That is the number the four-row kernel of §77 would have halved, and §77 explains why it cannot
-without moving the masked anchor. The exact form is possible in principle: the per-row-scale packer
-`quantize_a_4row_i8_hp_perrow` already reproduces four single-row packs byte for byte, and each
-row's reduction order over K would be unchanged, so a four-row kernel that applies four independent
-scales would be bit-exact. What exists instead is `hp_m4`, which applies one scale per group by
-construction, so this needs a new kernel rather than a call-site change.
+That makes the four-row form worth ~45 s of the 300 s - and it is exactly what §77 falsified,
+because `hp_m4` applies one scale to all four rows. The exact form is a new kernel, not a new call
+site. The per-row packer `quantize_a_4row_i8_hp_perrow` already exists and is byte-identical to
+four single-row packs, and the reference kernel already keeps the int8 sum per row
+(`a_sum_row[mi * k_subblks_per_superblk + ksi]`); the shared quantity is only the subblock scale
+and the superblock factor, read as `a_scale_row[0]` and `a_scale_avg_row[0]`. A per-row variant
+therefore has to read those two at `[mi]` and carry four of each through the loop, which is
+registers, not arithmetic - the K-order and the accumulation per row stay as they are, so it would
+be bit-exact rather than merely close.
 
 The three other large ops are each at a wall under the same invariant: GDN 62.3 s (bit-exact 8-row
 batching is neutral, §"gdn-done"), flash attention 59.8 s (GEMM-issue bound, §74.1), dense
@@ -6291,3 +6304,25 @@ batching is neutral, §"gdn-done"), flash attention 59.8 s (GEMM-issue bound, §
 Two smaller items that have not been looked at: `MAP_CUSTOM1` at 19.6 s over 80 calls (0.245 s
 each) and barrier time at 14.9 s. Both are prefill-only scheduling artifacts, so neither is
 covered by any existing measurement.
+
+## 79. Decode after a 10k prefill is not 1.86 tok/s
+
+The 10k runs report `eval time = 16638.77 ms / 31 runs (536.73 ms/token, 1.86 tok/s)`, which reads
+like a 3x regression against the 172.6 ms/token of §74.2. It is not; it is a measurement of 31
+steps that includes filling the slot bank from cold.
+
+Measured directly, same binary, same anchors, 63 decode steps:
+
+| | eval time | per token |
+|---|---|---|
+| `-b 2048` | 15520.54 ms / 63 | 246.36 ms (4.06 tok/s) |
+| `-b 10240` | 16024.41 ms / 63 | 254.36 ms (3.93 tok/s) |
+
+So the large batch of §76 costs decode 3%, and that is the whole of the difference at the `-b`
+level. The rest of the gap to §74.2's 172.6 ms is startup: that figure was taken as the marginal
+slope between two run lengths, which cancels the first-token fill, and a plain 63-step average
+does not. Both are correct statements about different quantities; only the marginal slope
+describes steady state.
+
+Both runs produce `4c4b4b3d32ba34d9fc18be8169fae780` for the 64-token continuation, so the batch
+size does not move the stream.
