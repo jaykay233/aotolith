@@ -8143,3 +8143,94 @@ UNARY group (18.5).
 
 At 156.2 ms the bandwidth floor of 62.3 ms is still 2.5x away, but every millisecond of it is now
 in ops that are neither weight-streaming nor expert I/O.
+
+## 98. Speculative decoding re-measured with the window on, and why it still loses
+
+§61 and §30.2 measured DSpark against a 303 ms/token baseline, taken when the per-layer
+decode window was still off. That configuration missed 425 experts per token and re-read
+717 MB, and speculation's entire argument was that a wide verification batch shares experts
+and amortises exactly that traffic. The window removed the traffic (29 misses, 48 MB/token),
+so the mechanism had to be re-measured rather than inherited. Same binary, same prompt,
+temperature 0, window 64 on by default.
+
+### 98.1 The result: still 2.67x slower
+
+| arm | short prompt `-n 32` | open prose `-n 128` |
+|---|---|---|
+| no draft | 3.1 t/s | 3.2 t/s |
+| D=2 | 1.3 t/s | 1.4 t/s |
+| D=4 | 1.2 t/s | 1.2 t/s |
+| D=8 | 1.0 t/s | 0.8 t/s |
+
+(`-n 32` includes the cold start, so these are not comparable to the 5.79 tok/s steady-state
+figure; they are comparable across rows of this table.)
+
+The draft is accepted, the numbers are deterministic, and the anchors hold. Speculation is
+simply slower.
+
+### 98.2 First hypothesis, falsified by its own test
+
+The `[K+1, 2]` batch pattern in the D=8 log showed `hit=0` and `unique/l` rising from 14 to
+37, which looked like the verification batch leaving the window: `LLAMA_MOE_WINDOW_MAX_ROWS`
+defaults to 1, so any width above 1 takes the shared prefill view, and that path calls
+`clear_layer_cache()` on every layer it touches. Forcing `LLAMA_MOE_WINDOW_MAX_ROWS=8` made
+the log say `窗口覆盖批宽 1..8（投机验证也走窗口）` and the hit counts confirm the window
+works (`hit=864/948/786`, misses 100-240 against 3000+ without):
+
+| arm, rows=8 | prose |
+|---|---|
+| no draft | 3.2 t/s |
+| D=4 | 1.2 t/s |
+
+Unchanged. Window coverage is not the reason, so this section does not claim it.
+
+### 98.3 What actually costs
+
+Per-round expert traffic, from the rows=8 D=4 run:
+
+```
+tok=2  unique/l=13  miss=31   bytes=52MiB     (window hits, tiny)
+tok=5  unique/l=25  miss=129  bytes=218MiB
+tok=5  unique/l=26  miss=108  bytes=182MiB
+tok=5  unique/l=24  miss=185  bytes=312MiB
+tok=5  unique/l=27  miss=139  bytes=235MiB
+```
+
+Baseline B=1 moves 48 MB per emitted token. A speculative round moves 52 + 218-405 = 270-460
+MB for the same one emitted token, i.e. **5.6x to 9.6x the expert bytes**, because the union
+of experts touched grows from 8 per layer to 21-27 per layer. Those bytes are not amortised
+over the round: the round emits one token, so the extra experts are pure added traffic.
+
+Three costs add up and only one thing pays:
+
+- **Pays**: the weight stream is shared across the K+1 positions, so a 5-position pass costs
+  less than five 1-position passes. Real, but bounded here: dense `MUL_MAT` is 38% of a
+  token, so at most that fraction can amortise.
+- **Costs**: the MoE expert union grows with batch width (8 -> 25 experts per layer), the
+  draft model runs K forward passes of its own 230 MB, and acceptance is close to zero.
+- **Net**: 3.2 -> 1.2 t/s.
+
+### 98.4 The break-even arithmetic
+
+A round that takes `C_round` and emits `1 + acc` tokens beats a baseline token of `C1` only if
+`C_round / (1 + acc) < C1`. The measured round costs about 2.7x a baseline token, so break-even
+needs `acc >= 1.7` accepted drafts. Measured acceptance on prose is 0-1 and the `[K+1, 2]`
+batch widths say the round almost always emits one token.
+
+This matches §30.2 from the other direction: draft 1 is already break-even (2.9 vs 2.9), and
+the crossover sits there. Speculation pays only where acceptance is near 1, which §30.2
+measured on the Paris prompt (10 drafts, 9 accepted) and not on ordinary continuation.
+
+The reason the shape is unfavourable **for this model in particular** is the MoE. Speculative
+decoding amortises a per-pass constant — the weight stream. This model's per-token cost is
+dominated by a per-pass *variable*: the number of distinct experts the batch routes to, which
+grows with batch width and does not amortise when the round emits one token. The thing
+speculation amortises is not the thing that dominates.
+
+### 98.5 Standing conclusion
+
+Plain decode stays the default. DSpark is integrated and correct, and `--spec-draft-n-max 10`
+remains right only when acceptance is known high for the request, which for a served model
+means measuring it per request rather than passing a flag. Against the current 172.74 ms/token
+default, speculation now has to beat a baseline that is 1.76x faster than the one §61 measured,
+with the same acceptance — so the case for it is weaker than §61 already found, not stronger.
