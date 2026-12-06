@@ -6247,3 +6247,47 @@ in speed and wrong in output is a trap for whoever reads this tree next; the pat
 
 What this closes: the MoE kernel is not where the 10k prefill goes. What it leaves open: the
 ~276 s of non-MoE CPU time in a 301 s prefill, which is the next thing to attribute.
+
+## 78. The op budget at one batch, and where the 68 s in MUL_MAT_ID goes
+
+Re-profiled at `-b 10240` with `GGML_OP_PROFILE=1`, prompt eval only (`-n 1`, wall 314 s,
+prompt eval 300.15 s, 28.36 tok/s):
+
+| op | calls | time | share |
+|---|---|---|---|
+| `MUL_MAT_ID` | 240 | 68.23 s | 22.7% |
+| `GATED_DELTA_NET` | 60 | 62.32 s | 20.7% |
+| `FLASH_ATTN_EXT` | 20 | 59.82 s | 19.9% |
+| `MUL_MAT` | 782 | 41.45 s | 13.8% |
+| `MAP_CUSTOM1` | 80 | 19.57 s | 6.5% |
+| barrier | - | 14.88 s | 5.0% |
+| `SSM_CONV` | 60 | 10.07 s | 3.4% |
+| `CONCAT` | 60 | 7.78 s | 2.6% |
+| `ADD` / `MUL` / `UNARY` | 1500 | 11.0 s | 3.7% |
+| everything else | - | 3.5 s | 1.2% |
+
+`MUL_MAT_ID` is the largest, and it is not mostly GEMM. The installer reports for the same op:
+
+```
+tok=8511 unique/l=237 miss=9467 hit=0 nth=6 bytes=15976MiB io=874MiB/s
+pread_wall=18269ms pmgmt=17950.6ms inst=18268.9ms
+```
+
+18.3 s of the 68.2 s is waiting for the expert pool. The other ~50 s is `hp_m1` computing one row
+at a time - 8511 tokens x 8 experts x 40 layers x 16 column panels, at 17.1 us per row-panel.
+
+That is the number the four-row kernel of §77 would have halved, and §77 explains why it cannot
+without moving the masked anchor. The exact form is possible in principle: the per-row-scale packer
+`quantize_a_4row_i8_hp_perrow` already reproduces four single-row packs byte for byte, and each
+row's reduction order over K would be unchanged, so a four-row kernel that applies four independent
+scales would be bit-exact. What exists instead is `hp_m4`, which applies one scale per group by
+construction, so this needs a new kernel rather than a call-site change.
+
+The three other large ops are each at a wall under the same invariant: GDN 62.3 s (bit-exact 8-row
+batching is neutral, §"gdn-done"), flash attention 59.8 s (GEMM-issue bound, §74.1), dense
+`MUL_MAT` 41.5 s (289 GMAC/s against the 376 that eight cores of `hp_m4` gives). This is what the
+227.6 s floor of §71 looks like when it is measured op by op instead of estimated.
+
+Two smaller items that have not been looked at: `MAP_CUSTOM1` at 19.6 s over 80 calls (0.245 s
+each) and barrier time at 14.9 s. Both are prefill-only scheduling artifacts, so neither is
+covered by any existing measurement.
