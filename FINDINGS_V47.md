@@ -7919,6 +7919,59 @@ The reward if that were solvable is concrete: 8.57 TMAC at 45.2 instead of 15.7 
 23.7 s, i.e. 44.5 s off a 296.6 s prefill (15%). It needs a new hp MoE kernel with per-row
 scales in separate vmadot operands, which is assembly work with no measured basis yet.
 
+### 95.5 Correction: the m4 layout already carries per-row scales
+
+The last sentence of 95.3 is wrong, and checking it turned up a usable lever. The `hp_m4`
+packing already stores four independent row scales per K32 subblock; the layout comment in
+`ime2_kernels.cpp` states it directly:
+
+```
+each K32 subblock is 136B:
+    8B   = 4 x fp16 row scales
+    128B = 4 x int8[32] row payloads
+```
+
+So the four rows of A do not share a scale, there is no per-row vmadot penalty to pay, and no
+new kernel is needed. On top of that, `quantize_a_4row_i8_hp_perrow` is already in the tree
+(`rvv_kernels.cpp:2410`, with a self-check that prints `scales_bad/payload_bad/asum_bad`), but
+it has **no callers**: it is dead code left from an earlier session.
+
+There is also a cheaper option than the per-row packer. The dense MUL_MAT path uses the
+*shared-scale* `quantize_a_4row_i8_hp`, and the 10k anchor passes with it, so four tokens
+sharing a quantization scale is already inside tolerance for this model. MoE could reuse that
+exact packer, which means two independent candidate wirings, one of which is provably
+anchor-safe in the dense context.
+
+The blocking work is therefore mechanical, not numerical:
+
+1. The MoE A-quantisation pass fills `quant_a_buffer` per row via `quantize_a_row_i8_hp`; it
+   would need to emit 4-row-packed blocks for rows of the same expert instead.
+2. The per-row loop at `ime.cpp:884` calls `gemm_kernel(..., count_m=1, ...)`; that would need
+   to become `count_m=4`, which dispatches straight into `hp_m4` with no kernel change.
+3. `hp_m4` writes `c_ptr` with `ldc`, so four consecutive rows of one expert need a small
+   scratch and four copies out to their scattered `dst` rows.
+
+Expected payoff is the 44.5 s computed in 95.3. It is not attempted in this session; it is
+written down here so the next step starts from the corrected mechanism rather than from "write
+new assembly".
+
+### 95.6 TCM deadlocks the prefill, reproducibly
+
+All numbers in this session are under `SPACEMIT_DISABLE_TCM=1`. Since §90 recovered the TCM
+blocks to 8/8 the obvious question is whether the TCM fast paths in `ime.cpp` are worth using,
+so 10k prefill was run with TCM enabled:
+
+- The 10k run reached `prefill #1 tok=2` after 859 MiB of expert reads, then stopped making
+  progress. It held all 8 blocks (`available_blocks=0/8`) with no output for over 9 minutes,
+  against a clean-tree baseline of 296 s.
+- The same hang occurred in §92.8 before the blocks had been released, so this is the second
+  observation of the same failure rather than a stale-block artifact.
+
+`spacemit-tcm-smi -c` returns the blocks to 8/8 after killing the process. TCM therefore buys
+nothing here and costs a hang, so `SPACEMIT_DISABLE_TCM=1` stays for every measurement and the
+TCM-dependent fast path in the MoE loop is not reachable in practice.
+
+
 ### 95.4 What this changes about the goal
 
 Nothing about the deliverables: findings are updated with every measurement, the patch is
