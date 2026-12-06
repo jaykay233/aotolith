@@ -6140,3 +6140,110 @@ that has been checked yet.
 
 So the 38 s remains conditional, and the condition is now a specific, bounded question rather than
 an unknown.
+
+## 76. The prompt batch was being re-read five times, and that was 62 s
+
+The 10k prefill reads its experts from NVMe, and until now it read them five times.
+
+`forward_mul_mat_id` streams one expert at a time out of the expert pool. The pool is 17 GiB
+(`experts-q4-real`, 40 layers x 256 experts x 1.69 MiB) against 16 GiB of RAM, so no expert set
+fits and the install path is a stream, not a cache. What varies is how many times a given expert
+has to be fetched, and that is decided by how many tokens are in flight when the MoE op runs.
+
+The MoE installer log says it directly. At the default `n_batch` of 2048, one 10k prefill is five
+batches:
+
+```
+[moe-ssd] prefill #2 tok=2048  unique/l=210 miss=8402 bytes=14178MiB ...
+[moe-ssd] prefill #5 tok=2048  unique/l=207 miss=8279 bytes=13971MiB ...
+[moe-ssd] total[final]: miss=45485 bytes=76755.9 MiB pread=360304ms
+```
+
+76.8 GB, at 850 MiB/s. Each batch touches about 82% of each layer's experts (207-210 of 256), and
+`hit=0` - by the time batch 2 asks for an expert batch 1 installed, the slot bank has evicted it,
+because batch 1's working set was 14 GiB against a 4.3 GiB bank. The read volume per batch is
+essentially "all experts this layer can route to", so it does not shrink with fewer tokens; it
+only multiplies with more batches.
+
+So the fix is to have one batch. `-b 10240` puts the whole prompt in one ubatch:
+
+| | default `-b 2048` | `-b 10240` |
+|---|---|---|
+| 10k prefill | 363.69 s (23.40 tok/s) | **301.22 s (28.25 tok/s)** |
+| NVMe read | 76.8 GB | **22.8 GB** |
+| read wall | 90 s | 25 s |
+
+**-62.5 s, +20.7%.** Re-checked on the clean tree after the four-row code of §77 was removed:
+**300.43 s, 28.33 tok/s**. All three anchors:
+
+```
+538a01ea67932df3700293ec90255be0   standard, -n 60
+9df75ffe92613a3f028587a53f6e69da   435-word masked, -ub 1024 -n 32
+35abb48ddafd70f4e11bf3b063dbd7ba   10k, -b 10240 -ub 10240 -n 32
+```
+
+This is free in the sense that matters here: batching is a scheduling decision, and each token's
+MoE row is computed by the same kernel with the same K-order whichever batch it travels in. The
+10k anchor reproduces, so nothing in the attention, SSM or MoE arithmetic depends on how the
+prompt was chunked.
+
+The floor is now visible: 22.8 GB is 13520 expert installs against a 10240-install working set, so
+the remaining headroom is 3.3 GB. A 10k prefill cannot read less than its own 17 GiB once.
+
+Two things this is not. It is not a cache fix - the pool is larger than RAM, so there is nothing to
+cache into. And it does not help decode, where there is one token per step by construction and the
+lookahead prefetch (§62) is already the only overlap available.
+
+## 77. The MoE four-row path: reachable, 2x per row, and inadmissible
+
+§75 left one question open: whether packing four activation rows with one shared int8 scale, so
+the four-row `hp_m4` kernel can be used for MoE, stays inside the 0.2% noise the masked anchor
+tolerates. It does not.
+
+Getting a measurement at all took three corrections, each of which produced a fast, plausible,
+and completely wrong "no gain" result first:
+
+1. **The TCM branch is not the one that runs.** With `SPACEMIT_DISABLE_TCM=1` - the setting every
+   measurement in this tree uses - `tcm_buffer` is null, so `forward_mul_mat_id` takes the `else`
+   branch at the bottom and walks rows as `quant_a_buffer + (i11 * nbw1 + i12 * nbw2)`. Patching
+   the TCM branch compiles, reproduces the anchors, and is never executed.
+2. **`ne11` is not 1.** For `MUL_MAT_ID`, src1 is `[n_embd, n_expert_used, n_tokens]`, so `ne11`
+   is 8. A guard of `ne11 == 1` - which reads like "one row" and is how the hp path was written -
+   excludes every prefill call.
+3. **The column range is not one `NB_COLS` panel.** `src0_cur_start` and `src0_cur_end` are
+   `(ith_n * ne01) / nth_n`, so a thread owns 64 columns, not 32. Requiring the width to be
+   `NB_COLS` excluded every call that survived the first two guards.
+4. **`i1` is the slot, not the expert.** Grouping four rows only needs them to share the expert,
+   which the outer loop already fixed; `i1` is where that expert sits in each token's top-8 and
+   varies freely. Testing it for equality rejected 156144 of 158736 groups.
+
+With counters in place (`LLAMA_MOE_HP_M4_STATS`) the path is confirmed to run:
+
+```
+[moe-hp-m4] rows4=3853248 t4=32467.0ms rows1=555008 t1=9474.7ms
+```
+
+3.85M rows through `hp_m4` at 8.4 us/row, 555k through `hp_m1` at 17.1 us/row. The four-row kernel
+is **2.0x per row**, which is what §69 predicted.
+
+Three things kill it anyway:
+
+- **The repack pays back the gain.** `hp_m4` reads one scale per four-row group (§70.1), so the
+  rows cannot be fed from the per-row packed buffer the parallel pass already built; they have to
+  be re-packed from float, and that second pack costs as much as the kernel saves. Total
+  thread-time 42.0 s against 41.1 s for all-single-row.
+- **It was never the lever.** At `-b 10240` the whole MoE GEMM is 41 s of thread-time out of
+  ~2400 thread-s across the prefill. Even a free 2x moves the wall clock by about 2%, and the
+  measured 300.04 s against 300.43 s on the clean tree is inside the run-to-run spread. §57.4's
+  larger `MUL_MAT_ID` figure was wall time that included waiting on installs, not kernel time.
+- **It moves the masked anchor.** Shared-scale packing changes the arithmetic and
+  `9df75ffe92613a3f028587a53f6e69da` becomes `338c543870abfa92565e0e3eb96c8646`. That is the
+  answer to §75, and it is the same answer the invariant has given every other time: the anchor
+  is not a formality and the headroom is spoken for.
+
+So the code is removed rather than left behind an environment variable. A switch that is neutral
+in speed and wrong in output is a trap for whoever reads this tree next; the patcher
+(`scripts/moe_hp_m4.py`) and the four corrections it took to measure are what is worth keeping.
+
+What this closes: the MoE kernel is not where the 10k prefill goes. What it leaves open: the
+~276 s of non-MoE CPU time in a 301 s prefill, which is the next thing to attribute.
