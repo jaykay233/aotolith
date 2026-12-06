@@ -7484,3 +7484,144 @@ Nothing in this section changes it. MUL_MAT is at 91-96% of the 4-row kernel on 
 shape; the f32 2048x256 op is the only MUL_MAT item with headroom and needs a new kernel; and
 the two pure-traffic ops resisted the change that the standalone benchmark recommended.
 Prefill remains 289.7 s = 29.4 tok/s with `barrier` at 5.0%.
+
+## 92. Decode is weight-bandwidth bound at 1857 MB/token, and the lm_head is 29% of it
+
+### 92.1 The budget, and the term the earlier dense estimate was short by
+
+Decode op profile, B=1, window 64, `-c 512 -n 96`, 95 eval steps, `GGML_OP_PROFILE=1`:
+
+| op | calls | ms | share |
+|---|---|---|---|
+| MAP_CUSTOM1 (expert install) | 3880 | 9895 | 40.1% |
+| MUL_MAT | 37927 | 6135 | 24.8% |
+| MUL_MAT_ID | 11640 | 2799 | 11.3% |
+| GATED_DELTA_NET | 2910 | 1514 | 6.1% |
+| barrier | — | 1332 | 5.4% |
+| CPY | 11640 | 669 | 2.7% |
+| CONCAT | 2910 | 646 | 2.6% |
+| GET_ROWS | 15714 | 548 | 2.2% |
+| SSM_CONV | 2910 | 352 | 1.4% |
+| UNARY | 16490 | 322 | 1.3% |
+
+The install is the largest single item at decode, which is the opposite of prefill, where
+MUL_MAT_ID and FLASH_ATTN_EXT lead. Decode is not a scaled-down prefill and its budget should
+not be inferred from one.
+
+Per shape, the largest single GEMM is not a layer at all:
+
+```
+MUL_MAT q6_K w=2048x248144 out=248144x1 calls=41 851.9ms avg=20778.5us
+```
+
+That is the output projection. The vocabulary is 248144, so at q6_K the lm_head streams
+417 MB per token: 21.3 ms of a 235 ms token, 29% of all weight traffic, and it does not appear
+in any per-layer shape. The dense figure used earlier today (874 MB) was short by exactly this
+term.
+
+### 92.2 Every GEMV already runs at the DRAM wall
+
+| stream | MB/token | ms/token | GB/s |
+|---|---|---|---|
+| dense transformer GEMMs | 874 | 43.3 | 20.2 |
+| lm_head (q6_K) | 417 | 21.3 | 19.6 |
+| experts from slot RAM | 566 | 31.3 | 18.1 |
+| **total** | **1857** | **95.9** | **19.4** |
+
+19.4 GB/s is 95% of the 20.4 GB/s DRAM figure. So MUL_MAT at B=1 has no kernel headroom: it is
+a pure streaming problem and the kernels are already at the memory wall. This withdraws the
+"13.5 GB/s, ~30 ms available" reading taken earlier, which divided the dense byte count by the
+MUL_MAT time while leaving the lm_head out of the numerator. With it in, the same ops are at
+20.0 GB/s.
+
+### 92.3 The floor
+
+1857 MB / 20.4 GB/s = 91 ms = 11.0 tok/s. 20 tok/s would need 1857 MB in 50 ms = 37 GB/s,
+which is above the 31.5 GB/s read-only ceiling measured in §90 and 1.8x what every GEMV here
+actually achieves. So 20 tok/s is not reachable at B=1 for this model and quantisation. 11
+tok/s is the wall; the rest of the present budget is install latency and the non-GEMM ops.
+
+### 92.4 The install is compulsory misses, not a cache-sizing problem
+
+Bank sweep, `-c 512 -n 96`, steady state, consecutive runs:
+
+| slots/layer | bank | miss/token | ms/token |
+|---|---|---|---|
+| 48 | 1920 | 38 | 249.2 |
+| 64 | 2560 | 21 | 233.4 |
+| 96 | 3840 | 21 | 234.2 |
+| 128 | 5120 | 21 | 237.5 |
+
+Hit rate saturates at 64 slots/layer: 96 and 128 buy back no misses and only cost RAM, which is
+why they are flat to worse. The 21 misses are compulsory. Each is one 1.6875 MiB random read.
+
+The device ceiling was measured directly with `dd iflag=direct`, which bypasses the page cache:
+790 MB/s sequential, 936 MB/s at 1.6875 MiB blocks. The install achieves 610-640 MB/s, i.e.
+68-81% of the device. The read path is not where the remaining time is either.
+
+### 92.5 Falsified: barrier parking. The 30x was a log-scaling misread
+
+The install reported 64 ms of wall clock per step against 1.8 ms of pread, which reads as CPU
+starvation: `ggml_barrier` is a bare spin loop, `MAP_CUSTOM1` runs the install on thread 0 only,
+so threads 1..7 spin through the whole install and the 4 I/O threads get one core.
+
+That reading was wrong. `pread_wall` and `bytes` are per-step; `inst` and `readall` accumulate
+over `span=32`. Divided out they agree (56 ms of pread inside a 64 ms install) and the install
+is I/O bound. Patching `ggml_barrier` to spin, then `sched_yield`, then `nanosleep` measured
+235.2 ms against 237.4 ms for the pure spin: no effect, reverted. The lesson is to check `span`
+before dividing anything out of that log line.
+
+### 92.6 The next-layer prefetch was off by default; turning it on is worth 6.5%
+
+Measured with alternating arms so page-cache warming cannot produce the difference:
+
+| arm | ms/token | miss | install |
+|---|---|---|---|
+| off | 235.4 | 21 | 66 ms |
+| on | 218.8 / 221.3 | 16 | 49-53 ms |
+
+The mechanism is not a prediction hit. `take()` reports `pfhit=0` in both arms, so the armed
+results are never handed back to the main path. What the worker does is install predicted
+experts into the target layer's own LRU window, which widens it from 64 to 72 slots (64 cache
+plus 8 reserved) and converts 5 of the 21 misses into ordinary hits. miss 21 -> 16 is the whole
+gain.
+
+Depth is not a lever: 1, 2, 4 and 8 all measured 218-224 ms with the same 72-slot window. In the
+current parser the value after `=` is only a boolean; depth comes from
+`LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH`, default 8.
+
+Two harness mistakes are worth recording because they each produced a wrong conclusion:
+
+- A 10k run with `-b 8512 -n 4` returned a wrong hash and looked like a numerics regression.
+  The anchor C command is `-b 10240 -ub 10240 -n 32` with `LLAMA_MOE_IO_THREADS=2` and no
+  `-fit off`. At the correct arguments the patched build returns `35abb48d...`.
+- Two 10k prefills ran concurrently because a polling command re-issued the launcher. That OOM
+  killed one run and left the others at 447 / 2341 ms, which looked like the prefetch change
+  costing memory. It was self-inflicted. With one run at a time the change is memory-neutral
+  here (`available` 10.6 GB after the runs).
+
+An earlier attempt at the same default also had the window restore wrong: it set the depth to 1,
+which shrinks the window to 65 slots and gives up the very effect being bought. The shipped form
+leaves the depth at 8 and only flips the default.
+
+### 92.7 What is left
+
+220 ms = 96 GEMM (at the DRAM wall) + 50 install (device-bound) + 16 GDN + 14 barrier + 7 CPY +
+7 CONCAT + 6 GET_ROWS + rest. Hiding the install completely would give about 170 ms = 5.9 tok/s.
+The 11 tok/s wall needs the ~50 ms of install and ~25 ms of small ops to both go to near zero,
+and neither is a kernel problem.
+
+### 92.8 TCM, observed but not a decode lever
+
+With TCM left enabled the run hung: 7:58 elapsed, no output, all 8 blocks held. `spacemit-tcm-smi`
+also shows blocks leaking into `busy` from dead PIDs after a kill; `spacemit-tcm-smi -c` returns
+them to 8/8. The 8 blocks total 3 MiB, which is irrelevant to a stream that moves 1.86 GB per
+token, so this is recorded as an observation rather than a lead. All decode numbers above are
+under `SPACEMIT_DISABLE_TCM=1`.
+
+### 92.9 Effect on the headline
+
+Decode moves 235.4 -> ~220 ms, i.e. 4.25 -> 4.55 tok/s. The target of 20 tok/s is out of reach
+at B=1: 92.3 puts the wall at 11 tok/s and the current distance to it is install latency plus
+small ops, not GEMM efficiency.
+
