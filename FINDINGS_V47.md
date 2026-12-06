@@ -8577,3 +8577,53 @@ which is the `valid_ep_count` loop, not the per-op staging site.
 Given 102.1, TCM cannot be used safely from benchmark scripts until blocks owned by dead PIDs are
 returned automatically. Until then every TCM experiment must start with `spacemit-tcm-smi -c` and
 verify `available_blocks=8/8`, or it will measure an aborted run as a hang.
+
+## 103. Expert I/O is charged per ubatch, almost independent of how many tokens that ubatch holds
+
+### 103.1 The measurement that kills the "bigger ubatch amortises I/O" idea
+
+2060-token prompt, `-b 512 -ub 512`, real weights, bank 640, `LLAMA_MOE_IO_THREADS=4`:
+
+```
+prefill #5  tok=512  unique/l=171  bytes=11570MiB  pread_wall=14639ms  io=790MiB/s
+prefill #6  tok=12   unique/l=56   bytes=3790MiB   pread_wall=3565ms   io=1063MiB/s
+prompt eval = 112.82 s / 2060 tokens = 18.26 tok/s
+```
+
+The decisive line is #6. It carries **12 tokens** and still moves **3.79 GB**. Per token that
+ubatch costs 316 MiB, against #5's 22.6 MiB. The read is not proportional to tokens; it is
+approximately proportional to the set of experts the ubatch's router selects, and routing
+saturates that set well before 512 rows.
+
+So the per-ubatch read is a floor: a 512-row ubatch touches ~171 of 256 experts per layer, and a
+12-row ubatch still touches 56. Going 512 -> 1024 buys less than the token ratio suggests, because
+the expert set is already near saturation at 512. This corrects an earlier reading of 103's numbers
+as "14x": the ratio of bytes-per-token between `-ub 512` and `-ub 10240` is real, but it comes from
+the last partial ubatch and from saturation, not from a linear amortisation that can be dialled up.
+
+### 103.2 Why there is no hit rate at all
+
+Every prefill ubatch reports `hit=0`. With `unique/l` between 56 and 228 and 40 layers, one ubatch
+needs 2240-9120 expert blocks while `--moe-slot-bank` provides 640. The bank cannot hold even one
+layer's worth of a 512-row ubatch, so no expert survives into the next ubatch and every ubatch
+re-reads from SSD. Enlarging the bank was measured and does not help decode (640 -> 2560 gave
+722 -> 715 ms/token), so the constraint is not bank capacity but the fact that the working set per
+ubatch exceeds the entire 16 GB of RAM, not just the cache: 14 GB of experts per ubatch is the
+whole model's routed weights.
+
+### 103.3 What this means for the prefill target, precisely
+
+Prefill at 512-row ubatches lands at 18.26 tok/s, against 29.7 recorded at `-ub 10240` (§96.7).
+Both are the same phenomenon with different denominators, and the ceiling is set by how many times
+the 14 GB expert set must be streamed:
+
+- bytes needed = (number of ubatches that saturate the expert set) x 14 GB
+- at 852 MiB/s measured sequential SSD read, 14 GB is 16.5 s per saturating ubatch
+- 10240 tokens / 10240-row ubatch = 1 saturating ubatch, so ~17 s of I/O for the whole prefill,
+  which is what makes 29.7 tok/s possible
+- 10240 tokens / 512-row ubatch = 20 saturating ubatches, so ~330 s, which is 30 tok/s only if
+  none of them saturate (they do, and it measures 18.26)
+
+Therefore the lever for prefill is **one giant ubatch**, and it is already what the 29.7 tok/s
+configuration does. The remaining 200/29.7 = 6.7x is not reachable by ubatch tuning, because a
+single saturating ubatch is already the floor and the read is 14 GB at a measured 852 MiB/s.
