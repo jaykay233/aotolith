@@ -1809,7 +1809,7 @@ index ebd4e34..72ddb3c 100644
          /*.mem_size   =*/ ggml_tensor_overhead()*8,
          /*.mem_buffer =*/ NULL,
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index f896b83..4f34441 100644
+index f896b83..a2143a2 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -859,24 +859,18 @@ static buft_list_t make_cpu_buft_list(const std::vector<llama_device> & devices,
@@ -1943,7 +1943,7 @@ index f896b83..4f34441 100644
  }
  
  std::string llama_model::arch_name() const {
-@@ -2104,15 +2161,35 @@ int32_t llama_model::moe_decode_window() const {
+@@ -2104,15 +2161,40 @@ int32_t llama_model::moe_decode_window() const {
      if (!pimpl->moe_experts) {
          return 0;
      }
@@ -1966,11 +1966,16 @@ index f896b83..4f34441 100644
 +        // 但只在这个 bank 真的装得下时才开：窗口装不下会让每层分配失败，
 +        // 那比不开更糟；装不到旧基线 32 的 bank 也保持关闭，避免把一个没测过的
 +        // 小窗口设成新默认。
-+        const int32_t fit  = params.moe_slot_bank / n_moe;
-+        const int32_t want = std::min<int32_t>(64, fit);
-+        if (want < 32) {
-+            return 0;
-+        }
++        // MOE_WINDOW_FIT_FIX (FINDINGS_V47 96): 64 was gated on
++        // `moe_slot_bank / n_moe`, as if each layer window were a carve-out of the shared
++        // bank. It is not: every layer gets its own decode tensor. With the bench bank of
++        // 640 and 40 MoE layers that gate computed 16, fell under the 32 floor, and turned
++        // the window off completely -- which is the 3.63 tok/s configuration, against
++        // 5.90 tok/s measured with the very same 64-slot window switched on. The shared bank
++        // then misses 425 experts per token and re-reads 717 MB, against 29 misses and
++        // 48 MB for the window. Fit is settled by the bind step, which already falls back to
++        // the shared bank when the tensors do not allocate.
++        const int32_t want = 64;
 +        LLAMA_LOG_INFO("%s: MoE decode window defaults to %d (bank %d / %d layers, 64 measured best)\n",
 +                __func__, (int) want, (int) params.moe_slot_bank, (int) n_moe);
 +        return want;
@@ -1983,7 +1988,7 @@ index f896b83..4f34441 100644
      int32_t want;
      if (strcmp(s, "auto") == 0) {
          want = params.moe_slot_bank / n_moe;
-@@ -2192,7 +2269,9 @@ int32_t llama_model::moe_prefetch_slots() const {
+@@ -2192,7 +2274,9 @@ int32_t llama_model::moe_prefetch_slots() const {
          return 0;
      }
      const char * s = std::getenv("LLAMA_MOE_LOOKAHEAD_PREFETCH");

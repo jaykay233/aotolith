@@ -7984,3 +7984,122 @@ configuration or scheduling.
 
 
 
+
+## 96. The decode default had the expert window switched off
+
+### 96.1 What the numbers said first
+
+Decode was being reported at 275 ms/token, well above the 175.86 ms steady state in §94. The
+difference is not drift: with the current tree, the per-layer decode window never turns on.
+
+```
+$ ... --moe-slot-bank 640 --mmap -c 2048 -n 320 -p "The capital of France is"
+[moe-ssd] decode-cache: off（模型侧未开启窗口；未设置时按 bank 尝试 64，装不下则关闭）
+```
+
+The attribution is in the per-token counter (`span=1`), and it is unambiguous: decoding on the
+shared bank misses **425 experts per token** of the 320 expert instances the token needs, i.e.
+the same experts are evicted and re-installed more than once per token, and the runtime re-reads
+**717 MB per token** from the expert files. A `LLAMA_MOE_SKIP_READ=1` run separates that from the
+compute: 274.81 ms/token with reads against 159.39 ms/token without, so **115 ms of every decode
+token was expert I/O**, 42% of the token time.
+
+### 96.2 Why the window was off
+
+§74 had already made 64 the default, and it works — the log shows 72 slots per layer when the
+environment variable is set. The default path is defeated by one line in the same function, which
+derived the width from the *shared bank*:
+
+```c
+const int32_t fit  = params.moe_slot_bank / n_moe;   // 640 / 40 = 16
+const int32_t want = std::min<int32_t>(64, fit);     // 16
+if (want < 32) { return 0; }                         // window off
+```
+
+That treats each layer's window as a carve-out of the shared bank. It is not: since the decode
+tensors became per-layer views, every layer owns its own slot space, and the bank size says
+nothing about whether a 64-slot window fits. With the benchmark bank of 640 the gate computed 16,
+fell under its own 32 floor, and turned the window off — so the §74 default was reachable only by
+setting the environment variable by hand, which is why §94 measured 175.86 ms while the default
+configuration ran at 275.4 ms.
+
+### 96.3 Window widths, measured
+
+Same command, same seed, 319 decode steps, only the window differs:
+
+| window | layout | ms/token | tok/s | miss/token | expert re-read |
+|---|---|---|---|---|---|
+| off (shared bank 640) | one 640-slot bank for 40 layers | 275.4 | 3.63 | 425 | 717 MB |
+| 32 | 40 slots x 40 layers | 225.9 | 4.43 | 171 | 288 MB |
+| **64** | **72 slots x 40 layers** | **169.5** | **5.90** | **28.7** | **48 MB** |
+
+The default is now 64 unconditionally. Fit is already settled downstream: the bind step logs
+`绑定失败，回退到共享 bank` and falls back when the per-layer tensors do not allocate, so a board
+that cannot hold 40 x 72 slots loses the window rather than failing.
+
+Remeasured with the new default on the same command: **172.74 ms/token = 5.79 tok/s**, against
+275.4 ms/token before the change. That is 1.59x on decode with no kernel change at all.
+
+### 96.4 The I/O ceiling moved, the compute ceiling did not
+
+At 48 MB/token of expert reads the I/O is no longer what bounds decode; 169 ms is now compute and
+the small ops of §94. The bandwidth floor from §93 is unchanged at 62.3 ms (1857 MB at
+29.8 GB/s), so decode still has 2.7x of headroom, but it is now headroom in `MUL_MAT` issue
+efficiency and the ~90 ms of non-GEMM ops, not in expert streaming.
+
+### 96.5 The four-row MoE path, wired and rejected
+
+§95.5 proposed promoting `MUL_MAT_ID` from `hp_m1` to `hp_m4` by feeding four rows per call, on
+the reading that `hp_m4`'s layout already carries four independent fp16 row scales. That reading
+is wrong, and wiring it end to end is what shows it.
+
+The wiring is three changes in `ime.cpp`: pack four rows with `quantize_a_4row_i8_hp`, call
+`gemm_kernel(..., count_m = 4, ...)` so the dispatcher selects `hp_m4`, and scatter the four
+output rows back to their own `dst` rows (rows of one expert are scattered tokens, so they are
+not evenly strided and cannot share an `ldc`). With `LLAMA_MOE_M4=1`:
+
+| check | `LLAMA_MOE_M4=0` | `LLAMA_MOE_M4=1` |
+|---|---|---|
+| standard prompt, `-n 60` | `538a01ea67932df3700293ec90255be0` | `538a01ea67932df3700293ec90255be0` |
+| masked 435-word prompt, `-ub 1024 -n 32` | `9df75ffe92613a3f028587a53f6e69da` | `bd60c55a27429d56aece138f62b7c981` |
+
+Anchor A holds because a five-token prompt never forms a four-row group; anchor B does form one
+and breaks, which is the same failure §25.3 recorded from the other side. The mechanism is in
+`quantize_a_4row_i8_hp`, which sets one scale per 32-wide subblock from the maximum over the four
+rows, and in the kernel, which reads that single scale with `flh fa0, 0(t6)` and applies it to all
+four accumulators. The four-scale storage in the layout is capacity, not use.
+
+The candidates for making it usable were checked and do not exist yet:
+
+- `quantize_a_4row_i8_hp_perrow` (`rvv_kernels.cpp:2410`) produces genuine per-row scales, and
+  `grep` finds **zero consumers** — no kernel reads them.
+- there is no `hp_m2`: the hp dispatcher has only `count_m >= 4` -> `hp_m4` and the one-row
+  `hp_m1`, so there is no half-width precision-safe step either.
+
+Making m4 precision-safe therefore needs a rewritten inner loop with four packed scale operands
+and four scale-product chains — the open item §25.3 named, not the wiring §95.5 hoped for. The
+wiring was reverted; the tree is byte-identical to the recorded patch
+(`f4c1bae`), and no `LLAMA_MOE_M4` code remains.
+
+### 96.6 No kernel uses the matrix engine
+
+The reason `hp_m4` tops out at 47.0 GMAC/s/core is visible in one search: across the whole
+SpacemiT backend there is not a single use of the IME2 **matrix** instructions. Every GEMM is the
+vector dot-product path (`vmadotsu.hp` / `vmadotu.hp`). 47.0 GMAC/s/core at 1.8 GHz is 26
+MAC/cycle/core, which is a vector engine's realistic issue rate, not a matrix engine's. The
+200 tok/s target needs 61.2 GMAC/s/core (§95.1), above the measured vector peak, so the only route
+left is to use the matrix engine that the existing kernels ignore.
+
+### 96.7 State after this section
+
+| | before | after |
+|---|---|---|
+| decode, 320-step average | 275.4 ms = 3.63 tok/s | **172.7 ms = 5.79 tok/s** |
+| decode, steady state | 175.86 ms (§94) | 169.5 ms measured with window 64 |
+| 10k prefill | 296.55 s = 28.7 tok/s | 286.0 s = **29.76 tok/s** |
+| anchor A / B / C | `538a01ea` / `9df75ffe` / `35abb48d` | unchanged, all three |
+
+Both numeric targets remain out of reach for the reasons in §95: 200 tok/s needs a matrix-engine
+kernel that does not exist, and 20 tok/s decode needs 37.1 GB/s against a measured 29.8 GB/s
+ceiling. The improvement in this section is real and free, and it moves decode further along the
+part of the gap that was never hardware.

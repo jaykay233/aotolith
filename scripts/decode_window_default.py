@@ -1,4 +1,4 @@
-"""Make the decode expert window default to 64 once the bank can hold it.
+"""Make the decode expert window default to 64, independent of the shared bank.
 
 Section 74 measured, at steady state, on the same boot and the same bit-exact
 output:
@@ -13,10 +13,11 @@ variables, so this makes it the default.
 
 Three changes:
 
-1. `llama_model::moe_decode_window()` - unset now means "try 64", clamped to what
-   the slot bank can actually hold, and left off when the bank cannot reach the old
-   bank=32 baseline. A window that does not fit fails per layer at run time, so
-   "off" is the safe fallback rather than a partial window.
+1. `llama_model::moe_decode_window()` - unset now means 64. Section 96 records what
+   the first attempt got wrong: it clamped 64 to `moe_slot_bank / n_moe` and turned
+   the window off below 32, which on bank 640 / 40 layers is 16. Each layer's window
+   is its own decode tensor, so the bank is not the thing that decides fit. Binding
+   already falls back to the shared bank when the tensors do not allocate.
 2. `kMoeSlotBankRamBaseline` 32 -> 64. The RAM guard has to permit the resident
    set this now asks for: 40 layers * 64 slots * 1.69 MiB = 4.3 GiB.
 3. The init log says what was actually resolved instead of only echoing the knob.
@@ -67,14 +68,12 @@ WIN_NEW = """    // MOE_WINDOW_DEFAULT_BEGIN
         // 303.8 ms/token，64 是 172.6，96 回退到 180.4（miss 更少但 pmgmt 更贵），
         // 所以 64 是峰值。
         //
-        // 但只在这个 bank 真的装得下时才开：窗口装不下会让每层分配失败，
-        // 那比不开更糟；装不到旧基线 32 的 bank 也保持关闭，避免把一个没测过的
-        // 小窗口设成新默认。
-        const int32_t fit  = params.moe_slot_bank / n_moe;
-        const int32_t want = std::min<int32_t>(64, fit);
-        if (want < 32) {
-            return 0;
-        }
+        // MOE_WINDOW_FIT_FIX (FINDINGS_V47 96): 那个 fit 闸门把这条默认锁死了 ——
+        // 640 槽 / 40 层 = 16，落到 32 的门槛以下，窗口整个关掉，于是测出的
+        // 5.79 tok/s 只有手动导出环境变量才拿得到。每层窗口是它自己的 decode
+        // 张量，不是共享 bank 切出来的，bank 大小推不出窗口装不装得下；装不下由
+        // 绑定步骤回退（`绑定失败，回退到共享 bank`）。
+        const int32_t want = 64;
         LLAMA_LOG_INFO("%s: MoE decode window defaults to %d (bank %d / %d layers, 64 measured best)\\n",
                 __func__, (int) want, (int) params.moe_slot_bank, (int) n_moe);
         return want;
