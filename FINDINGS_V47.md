@@ -7130,17 +7130,25 @@ removes the bytes:
 So 17.57 s (6.1%) of the pass is I/O that does not overlap with compute, and 31.61 tok/s is the
 ceiling for any scheduling change that does not touch a kernel.
 
-### 88.2 IO thread count: 4 is the optimum, and it refutes the 86.2 extrapolation
+### 88.2 IO thread count spans 2.2%: the install path is saturated at two threads
 
 | LLAMA_MOE_IO_THREADS | prompt eval | tok/s | self-reported bytes |
 |---|---|---|---|
-| 2 | 332.80 s | 25.57 | 17863.9 MiB |
+| 2 | 292.81 s | 29.07 | 17863.9 MiB |
 | 4 | 286.83 s | 29.67 | 22845.4 MiB |
 | 8 | 286.24 s | 29.73 | 17863.9 MiB |
 
-Two threads cannot feed the drive, so exposure grows by 46 s. Eight threads are identical to
-four: the IO threads block in `preadv` and do not consume issue slots, which is why adding four
-more of them costs nothing.
+The first measurement of this sweep said 332.80 s at two threads. That number is void: the
+sweep was issued twice and the two copies overlapped on the board for 87 s, so one arm of each
+copy ran against a second full model process. 88.6 records how that was found and what the
+clean numbers are. Re-measured solo, two threads give 292.81 s (and 291.84 s in the duplicate's
+uncontaminated arm, which agrees).
+
+So the whole range from two to eight threads is 292.81 -> 286.24 s, 2.2%, and the plateau starts
+at two. Two threads are enough to saturate the drive because the reads are 1.6875 MiB spans
+issued as single `preadv` calls, not a stream of small requests. Going from four to eight threads
+costs nothing, which is the useful part: the IO threads block in `preadv` and do not consume
+issue slots, so the install path is nearly free in CPU terms.
 
 This last point matters beyond the table. 86.2 measured a 1.70x slowdown of the GDN row loops
 under four deliberately CPU-bound rival threads and attributed 76% of the model-vs-standalone
@@ -7178,6 +7186,7 @@ The miss counts across the arms of 88.2 and 88.3 do not order with wall time:
 
 | IO threads | misses | MiB read | prompt eval |
 |---|---|---|---|
+| 2 | 10586 | 17863.9 | 292.81 s |
 | 4 | 13538 | 22845.4 | 286.83 s |
 | 8 | 10586 | 17863.9 | 286.24 s |
 | 4 + readahead | 10586 | 17863.9 | 289.13 s |
@@ -7201,3 +7210,39 @@ Prefill 287.4 s at 29.6 tok/s. The three numerically-free scheduling knobs of th
 measured and none of them pays. What is left in the budget is kernel work in four ops that
 88.0 lists, every one of them either at a measured ceiling or blocked by the precision
 invariant.
+
+### 88.6 A duplicated sweep ran concurrently on the board, and the timing table caught it
+
+The 88.2 sweep was issued twice. The two copies started 9m21s apart and the first copy ran
+647.8 s, so from 06:32:02 to 06:33:29 both were executing the same 10k prefill on the same
+board: two 8-thread models, 16 threads, 8 cores. Each copy contributed one contaminated arm,
+and only the copy whose output was read was reported, so the contaminated value entered 88.2 as
+if it were clean.
+
+The contamination is visible without rerunning anything, because the two copies disagree on the
+same configuration:
+
+| config | copy A (06:22:41) | copy B (06:32:02) |
+|---|---|---|
+| IO_THREADS=2 | 291.84 s | 332.80 s |
+| IO_THREADS=8 | 312.28 s | 286.24 s |
+
+Aligning the two timelines identifies which arm of each copy was alone: A's 2-thread arm ended at
+06:27:32, before B existed, and B's 8-thread arm began at 06:37:34, after A had exited. Those two
+values are the clean ones, and a solo re-measurement of 2 threads returned 292.81 s, agreeing
+with A's clean 291.84 s rather than with the published 332.80 s.
+
+Two consequences beyond the corrected table:
+
+- A duplicated invocation is not self-evident. The harness reported one shell task, and the
+  duplicate's completion notification arrived an hour later with a different task id, after the
+  numbers had already been written up. Board measurements should start by asserting that no
+  other `llama-completion` is running and no other shell task is in flight, which is how the
+  stray-process checks elsewhere in this document are already done.
+- The self-reported `pread=` totals under contention are not a usable cost attribution: the
+  contaminated 2-thread arm reported 56.8 s of `pread` while the clean one reports 51.8 s, a 10%
+  difference that cannot be separated from the contention itself.
+
+Everything in 88.3 and 88.4 was measured solo and is unaffected. The 88.2 conclusion survives in
+corrected form: the IO thread count spans 2.2% and the plateau starts at two threads, so the
+install path neither limits prefill nor competes for issue slots.
