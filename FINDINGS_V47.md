@@ -7625,3 +7625,112 @@ Decode moves 235.4 -> ~220 ms, i.e. 4.25 -> 4.55 tok/s. The target of 20 tok/s i
 at B=1: 92.3 puts the wall at 11 tok/s and the current distance to it is install latency plus
 small ops, not GEMM efficiency.
 
+## 93. The DRAM ceiling was the wrong one, and decode was leaving 35% of it on the table
+
+### 93.1 Resolving 20.4 against 30.2
+
+§92.2 divided the decode stream by 20.4 GB/s and reported 19.4 GB/s as "95% of DRAM, so the
+GEMV has no headroom". §90 had measured a 30.2 GB/s copy and a 31.5 GB/s read on the same
+cluster. Both cannot be the ceiling, and the answer decides whether decode has 0% or 50% of
+room, so it was measured directly with `scripts/copy_bw_size.cpp`, which runs the same read and
+copy at working-set sizes from 1 MiB to 512 MiB:
+
+| MiB | read GB/s | copy GB/s |
+|---|---|---|
+| 1 | 23.46 | 13.89 |
+| 4 | 20.71 | 11.39 |
+| 32 | 18.78 | 11.04 |
+| 128 | 19.27 | 10.82 |
+| 512 | 19.62 | 11.59 |
+
+The read curve is flat from 1 MiB, which is resident in the 4 MB L2, all the way to 512 MiB.
+A flat curve that ignores the cache says the limit is one core's load pipeline, not memory.
+So the single-stream number is not the bus.
+
+`scripts/copy_bw_mt.cpp` then measured the aggregate over N threads reading disjoint slices of
+one 512 MiB buffer, three runs each, reproducible to within a few percent:
+
+| threads | aggregate GB/s |
+|---|---|
+| 1 | 19.8 |
+| 2 | 29.7 |
+| 3 | 17.7 |
+| 4 | 29.8 |
+| 5 | 23.4 |
+| 6 | 24.0 |
+| 7 | 20.5 |
+| 8 | 23.2-25.1 |
+
+The aggregate ceiling is **29.8 GB/s**, reached with 2-4 streams. (The non-monotonic shape is
+reproducible across runs; 2 and 4 pair up on the memory channels and 3 and 5-8 do not, which is
+worth knowing but was not chased further.)
+
+That retires 20.4 GB/s as the yardstick for this op class and explains §90's 30.2. It also
+means §92.2's conclusion was wrong in direction: every decode GEMV at 19.4 GB/s was at **65%**
+of what the memory system delivers, not 95%.
+
+### 93.2 Decode was over-threaded
+
+Since 8 streams measure below 4, the obvious in-situ question is whether the 8 decode threads
+are oversubscribed. Whole-run A/B, the only method §90.5 allows for this op class, with
+`-tb 8` fixed so prefill keeps all cores, `-c 512 -n 96`, three alternating reps:
+
+| decode threads | ms/token (3 reps) | mean |
+|---|---|---|
+| 8 | 220.09 / 220.71 / 222.36 | 221.05 |
+| 6 | 208.01 / 207.20 / 207.53 | **207.58** |
+| 4 | 207.74 / 209.27 / 209.23 | 208.75 |
+
+**6.1% for two fewer threads.** The attribution says where it comes from: MUL_MAT is 69.7 ms at
+8 threads, 62.5 at 6, and 60.0 at 4, while the expert install is unchanged. So the single-token
+GEMV streams its weight rows faster with fewer threads; a decode pass is bandwidth bound and
+the extra threads queue against the memory system instead of adding useful work. They also stop
+competing with the MoE install's IO helpers, which run concurrently with compute.
+
+Thread count does not change per-output accumulation order (rows are partitioned, not reduced),
+so this is numerically free, and the anchors confirm it.
+
+### 93.3 Shipped as a default, not a flag
+
+`llama-context.cpp` now caps the decode thread count by two cores when at least 8 were asked
+and the expert stream is active. The condition uses `!batched`, so it can only apply to the
+single-token path; prefill goes through `n_threads_batch` and never enters the branch.
+
+Default-path verification with no `-t` and no `-tb`: **208.35 / 206.24 ms/token**. All three
+anchors re-verified on the changed tree:
+
+```
+A 538a01ea67932df3700293ec90255be0
+B 9df75ffe92613a3f028587a53f6e69da
+C 35abb48ddafd70f4e11bf3b063dbd7ba
+```
+
+### 93.4 Corrected decode floor
+
+1857 MB/token against the measured 29.8 GB/s aggregate, not the 20.4 nominal:
+
+    1857 MB / 29.8 GB/s = 62.3 ms = 16.0 tok/s
+
+So the wall is 16 tok/s, not the 11 recorded in §92.3, and 92.3's "95% of DRAM" reading is
+withdrawn. 20 tok/s still needs 37.1 GB/s, which is 24% above the measured aggregate ceiling,
+so it remains out of reach at B=1 for this model and quantisation, but by a quarter rather than
+by a factor of two.
+
+Current state: 235.4 -> 207 ms/token over this session (prefetch default-on 235.4 -> 221, then
+the thread cap 221 -> 207), i.e. 4.25 -> 4.83 tok/s. The remaining budget is the same 96 ms of
+GEMM, now at 65% of the memory system rather than at its edge, plus 50 ms of install, 16 ms of
+GDN, 14 ms of barrier and ~25 ms of small ops. The GEMM gap is the largest single number left
+and it is a kernel-shape question, not a cache or scheduling one.
+
+### 93.5 IME2 was never disabled
+
+Checked while looking for the matrix engine, because §57.4 recorded "no matrix engine here (TCM
+unavailable)". That conclusion was about the kernel family, not the engine. All eight
+`SPACEMIT_RISCV_COMPILER_SUPPORT_*` probes in the build cache are 1, so `RISCV64_SPACEMIT_IME2`
+is defined and the IME2 branches are live; `use_ime2` is chosen from the core arch (a100), not
+from TCM, and `use_tcm` gates only the TCM buffer pool. The kernel that path selects for q4_0,
+`ime2::gemm_kernel_i8i4_hp`, dispatches to the same `hp_m4` / `hp_m1` pair measured at 47.0 and
+18.1 GMAC/s/core. So there is no dormant engine to unlock and TCM is not a prerequisite, which
+settles that lead as closed.
+
+

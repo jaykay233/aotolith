@@ -1743,6 +1743,27 @@ index 5de9cb5..935a36d 100644
      float max = -INFINITY;
      for (int i = 0; i < n; ++i) {
          max = MAX(max, x[i]);
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 81296e3..a172499 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2578,6 +2578,16 @@ ggml_status llama_context::graph_compute(
+     int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
+     ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
+ 
++    // DECODE_THREAD_CAP (FINDINGS_V47 93): a single-token pass is bandwidth bound, not issue
++    // bound, so it saturates DRAM before the last cores join in. Measured with -tb 8 fixed,
++    // three alternating reps: 8 threads 221.05 ms/token, 6 threads 207.58, 4 threads 208.75.
++    // The gain is in MUL_MAT (69.7 ms at 8 vs 62.5 at 6), i.e. the GEMV streams better with
++    // fewer threads, and those threads also stop competing with the MoE install's IO helpers.
++    // Only the decode side is touched: prefill uses n_threads_batch and keeps all cores.
++    if (!batched && n_threads >= 8 && model.moe_experts_layer_count() > 0) {
++        n_threads -= 2;
++    }
++
+     if (backend_cpu != nullptr) {
+         auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
+         auto * set_threadpool_fn = (decltype(ggml_backend_cpu_set_threadpool) *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_threadpool");
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
 index ebd4e34..72ddb3c 100644
 --- a/src/llama-model-loader.cpp
