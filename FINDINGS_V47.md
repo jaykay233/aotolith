@@ -6366,3 +6366,65 @@ against the `-n 32` reference hash and produced `060fa914...`, which reads like 
 anchor. The reference hashes are configuration-specific; `-n 1` and `-n 32` are different
 runs and their outputs are not comparable. The check that matters reproduced both of the
 short anchors and the 10k one at its own configuration.
+
+## 81. The four-row MoE kernel is a shared-scale kernel by construction
+
+Section 77 left the per-row four-row kernel as the next item, on the theory that the
+shared scale was a packer choice and the kernel could be taught to read four scales.
+Reading the instruction mix settles it: the four-row form gets its throughput from the
+shared scale, so the two cannot be separated.
+
+Counted over one K32 subblock, in the no-zp body of each kernel in
+`ggml/src/ggml-cpu/spacemit/ime2_kernels.cpp`:
+
+| kernel | vmadot | `vpack.vv` (scale vectors) | accumulators written | outputs |
+|---|---|---|---|---|
+| `gemm_kernel_i8i4_hp_m1` | 8 | 4 | 32 | 1 row x 32 cols |
+| `gemm_kernel_i8i4_hp_m4` | 16 | 8 | 128 | 4 rows x 32 cols |
+
+The four-row kernel writes four times the outputs with twice the instructions, which is
+the measured 2.6x per-row speedup (18.1 vs 47.0 GMAC/s/core). The scale side is what
+makes that possible: `hp_m4` builds exactly one scale vector per subblock, from
+`flh fa0, 0(t6)` - row 0's fp16 subblock scale - plus its shift cofactor `fa2 = fa0 * 16`.
+The other three rows' scales are at `+2/+4/+6` in the same 8-byte header and are never
+loaded. Their a_sum values at `a_sum[16r]` *are* loaded per row, but a_sum is a correction
+term, not the scale.
+
+So the operand has no row dimension: 32 fp16 lanes cover 32 columns, and the same lane
+applies to all four rows. That is why the layout in section 77 held a per-row packer and
+still moved the masked anchor to `338c5438` - the kernel multiplied rows 1-3 by row 0's
+factors.
+
+What a genuinely per-row four-row kernel would require: four scale vectors per subblock
+instead of one, so four `vpack.vv` chains, and four vmadot passes. That is the same vmadot
+count as four `hp_m1` calls. It could still win by keeping the B payload resident across
+the four passes - B is already loaded as four whole-register `vl4r.v` loads per subblock -
+but that is a new kernel with its own register allocation, not a change to the packer or
+the call site.
+
+Practical consequence: the 45 s in `MUL_MAT_ID` stays. The 68.2 s is 8.569 TMAC at
+125.6 GMAC/s aggregate, which is 87% of what four `hp_m1` calls achieve standalone
+(18.1 GMAC/s x 8), so the op is already running the best kernel it currently has. Closing
+the gap needs B-resident four-pass kernel work, and the acceptance test is bit-exact
+agreement with four `hp_m1` calls across random tensors, not an anchor alone.
+
+### 81.1 A standalone kernel harness is the right tool, and it needs thread registration
+
+The acceptance test above wants a harness that links `libggml-cpu.so` and calls
+`gemm_kernel_i8i4_hp` on random A and B, comparing against four `count_m = 1` calls. It
+builds and runs, but a single-threaded process faults with `Illegal instruction` at the
+first vmadot: the IME2 path expects the calling thread to be a registered worker, and the
+model only gets that through the ggml threadpool. Two things had to be right before the
+kernel was even reached, and both are worth recording because they are easy to get wrong:
+
+- `SPACEMIT_DISABLE_TCM=1` is not just about which code path runs. `ime_env.cpp` only
+  bumps `aicpu_id_offset` when TCM init succeeds, so a harness without that variable gets
+  offset 8 and issues IME2 against the wrong aicpu ids.
+- `taskset` cannot widen affinity on this board from an ssh session - the shell is
+  restricted to `0-7` and requests for `0xff00` return `EINVAL` - so the harness has to
+  accept running on the X100 cluster, which is what the model does too
+  (`Cpus_allowed_list: 0-7` for a live `llama-cli` process).
+
+The harness was discarded rather than left broken in the tree. When the four-pass kernel
+gets written it should be reintroduced together with a worker-thread registration call,
+because comparing against an anchor costs a five minute prefill per iteration.
