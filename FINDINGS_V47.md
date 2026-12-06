@@ -5975,3 +5975,125 @@ recorded after it. Two consequences:
 - only adjacent A/B on the current boot is comparable. The §71 floor table is built from *ratios*
   inside one profile (op shares of a single 296.27 s run), so it survives the drift; the absolute
   seconds in it do not.
+
+## 74. FA section attribution at 10k, and decode window 64 as the new default (1.67x)
+
+### 74.1 Where the flash attention time actually goes
+
+`scripts/fa_sections_now.py` instruments the tiled loop with `clock_gettime` and prints cumulative
+per-thread totals, so the last line of a run is the whole op. At 10k, `-t 8`, bank 768:
+
+```
+[fa-sec] iters=118070 mask=40.77 kpack=54.85 qk=203.46 post=8.29 softmax=147.11 vpack=8.17 pv=181.95 total=644.60
+```
+
+| section | thread-s | share |
+|---|---|---|
+| qk | 203.46 | 31.6% |
+| pv | 181.95 | 28.2% |
+| softmax | 147.11 | 22.8% |
+| kpack | 54.85 | 8.5% |
+| mask | 40.77 | 6.3% |
+| post | 8.29 | 1.3% |
+| vpack | 8.17 | 1.3% |
+| **total** | **644.60** | 8 threads -> 80.6 s wall |
+
+The 80.6 s wall matches FA's share of the op profile, so the attribution is complete: nothing
+significant is hiding outside the seven sections.
+
+Two corrections to the numbers this section replaces:
+
+- the first version of this instrumentation used plain globals for the timestamp and the counters.
+  Eight threads overwrote each other's `t0` before reading it, and it reported 84.05 thread-seconds
+  for an op that is really 644.60. Anything built on that number was wrong by 7.7x. Counters are now
+  indexed by `ith`.
+- the instrumentation is free: 388.97 s and 384.06 s with the timers on, against 387.62 s without.
+
+**The GEMM is not the overhead.** `qk + pv = 385.4` thread-s for 3.96 TMAC, which is
+**10.3 GMAC/s per core**. `GEMM_RM` is already 7, the ceiling for LMUL=4 (RM accumulators + 1 B
+vector <= 8 register groups). So the "raise RM" lever is spent, and the remaining 4.5x gap to the
+128-lane-by-1.8-GHz figure is not bandwidth either: a QK call moves about 10 MB in 0.98 ms, 10 GB/s,
+well under L2. That points at issue rate on the scalar `A[i][kk]` broadcast, which is a different
+piece of work from the one this section was scoped to do.
+
+The numerically free part is `kpack + mask + vpack = 103.8` thread-s = 13 s wall, i.e. about 3.4% of
+the run. Worth taking, but it is not the 30 s the earlier note in this file assumed.
+
+### 74.2 Decode: window 64, measured at steady state
+
+Timing a single short run measures model load and window warm-up, not decode. The first attempt read
+33.75 s for 64 tokens and 237 MiB/token of expert reads against the 111 MiB steady-state figure,
+because each layer's window starts empty. `scripts/decode_rate.sh` runs the same arm at two lengths
+and reports the slope, which cancels everything fixed per process.
+
+Same boot, same bit-exact output, `LLAMA_MOE_LOOKAHEAD_PREFETCH=1`, depth 8:
+
+| window | marginal | tok/s | decode miss | pread |
+|---|---|---|---|---|
+| 32 | 303.79 ms/token | 3.29 | 29466 | 74316 ms |
+| **64** | **172.63 ms/token** | **5.79** | **7380** | **31597 ms** |
+| 96 | 180.41 ms/token | 5.54 | 6465 | 31767 ms |
+
+64 is the peak. 96 misses 12% fewer experts but pays more in slot management than it saves on the
+device, so the 4.3 GiB it needs is not worth it. 64 -> 96 also shows the curve is flat rather than
+still climbing, so there is no larger window to chase.
+
+**1.76x**, and the output md5 is `4c4b4b3d32ba34d9fc18be8169fae780` at all three windows: the window
+only decides which experts are resident, and an expert is the same bytes in any slot.
+
+### 74.3 Making 64 the default, which needed two fixes
+
+64 was only reachable by exporting three variables, and the first attempt to make it the default did
+nothing, for a reason worth recording:
+
+`llama_moe_slot::resolve_decode_window()` opened with
+
+```cpp
+const char * s = std::getenv("LLAMA_MOE_DECODE_WINDOW");
+if (!s || !*s) { moe_log("decode-cache: off"); return; }
+```
+
+and returned before it ever asked the model, while a comment twelve lines further down said the width
+must come from `model.moe_decode_window()` "as the single source". The gate made that impossible.
+
+Now:
+
+- `llama_model::moe_decode_window()` - unset means "try 64", clamped to `bank / n_moe`, and left off
+  when that is below the old bank=32 baseline. A window that does not fit fails per layer at run
+  time, so off is the safe fallback rather than a partial window.
+- `resolve_decode_window()` consults the model only. The variable was already resolved there during
+  load, and that same value built the per-layer tensor layout, so reading it again here is a
+  disagreement waiting to happen.
+- `kMoeSlotBankRamBaseline` 32 -> 64, because the guard has to permit the resident set this asks
+  for: 40 layers * 64 slots * 1.69 MiB = 4.3 GiB.
+
+Explicit values are untouched: `0` is still off, `auto` is still `bank/layers`.
+
+Verified on the default (`--moe-slot-bank 2560`, no window variable):
+
+```
+bank 2560 -> decode-cache: window 72 slots (64 + K=8 prefetch)
+bank  768 -> decode-cache: off  (bank/40 = 19 < the 32 baseline)
+marginal 182.33 ms/token -> 5.49 tok/s, md5 4c4b4b3d32ba34d9fc18be8169fae780
+```
+
+5.49 against 3.29 for window 32 is **1.67x** on the default path. All three anchors hold on this
+configuration:
+
+```
+standard -n 60     538a01ea67932df3700293ec90255be0
+masked 435w        9df75ffe92613a3f028587a53f6e69da
+10k, -ub 10240     35abb48ddafd70f4e11bf3b063dbd7ba
+```
+
+### 74.4 What this does and does not change about the decode target
+
+Decode compute is about 1.1 GMAC/token. At the m1 rate of 18.1 GMAC/s/core over 8 cores that is
+7.6 ms of the 182 ms, so decode is not compute bound and never was. Install is now
+`7380 misses over 128 tokens = 15.3 MiB/token` at the device's 0.86 GB/s, so roughly 18 ms of the
+182; the rest is `MUL_MAT` for the dense weights, slot management, and barriers.
+
+The floor argument in §73 stands and the window work does not move it: 20 tok/s needs 50 ms/token
+while the structural expert traffic alone was 111 MiB/token before and is 15 MiB/token now, and the
+remaining 167 ms is not expert reads. Getting further needs the dense-weight stream and the per-token
+barriers, not a bigger window.
