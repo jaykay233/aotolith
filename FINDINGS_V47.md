@@ -8627,3 +8627,31 @@ the 14 GB expert set must be streamed:
 Therefore the lever for prefill is **one giant ubatch**, and it is already what the 29.7 tok/s
 configuration does. The remaining 200/29.7 = 6.7x is not reachable by ubatch tuning, because a
 single saturating ubatch is already the floor and the read is 14 GB at a measured 852 MiB/s.
+
+### 103.4 The canonical 10k configuration, re-measured: 29.87 tok/s, no regression
+
+`-c 12288 -b 10240 -ub 10240 -t 8`, real weights, bank 640, `LLAMA_MOE_IO_THREADS=4`,
+`SPACEMIT_DISABLE_TCM=1` (required: see 102.1, a leaked pool aborts at bind):
+
+```
+prefill #1  tok=2     bytes=859MiB   pread_wall=753ms
+prefill #2  tok=8511  bytes=15976MiB pread_wall=17085ms   io=934MiB/s
+prompt eval = 284.97 s / 8511 tokens = 29.87 tok/s
+eval        = 16.92 s / 31 runs = 545.72 ms/token = 1.83 tok/s
+```
+
+Two things this settles.
+
+**The figure is stable.** 29.87 against the 29.76 recorded in §96.7, on a rebuilt tree that
+carries the TCM state reset. No regression from this session's edits.
+
+**The whole 10k prefill pays one 16 GB read.** `prefill #2` carries 8511 tokens and 15.98 GB, and
+`pread_wall` is 17.1 s of the 285 s total. The remaining 268 s is compute on eight cores, since the
+run sits at 800% CPU. That is the opposite split from a 512-row ubatch, which is 14.6 s I/O against
+a 512-token row count. So the large-ubatch configuration is not winning on I/O the way §103.3
+sketched; it wins because 8511 rows give the eight cores enough work to stay parallel, and it pays
+the expert read exactly once.
+
+**Decode after a 10k prefill is 1.83 tok/s**, against 2.87 measured cold after a 5-token prompt
+(§102.2 with reads). The prefill leaves the expert window cold for the decode phase, which is the
+`LLAMA_MOE_PREWARM` case the LES layer already implements and that nothing currently uses.
