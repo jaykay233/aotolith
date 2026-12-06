@@ -6326,3 +6326,43 @@ describes steady state.
 
 Both runs produce `4c4b4b3d32ba34d9fc18be8169fae780` for the 64-token continuation, so the batch
 size does not move the stream.
+
+## 80. Falsified: CONCAT's per-element memcpy was not the problem
+
+§78 listed `CONCAT` at 7.78 s over 60 calls as an unexamined prefill artifact. It is
+`ggml_compute_forward_concat_any`, which walks four nested loops issuing one `memcpy` of
+`len` bytes (4) per element and parallelises only `i2`. The concat in question is
+`ggml_concat(d_a, d_b, 1)` in the split-MoE path, shape `[n_embd 2048, 8, n_tokens]`
+against a split at 4 experts, so `ne2` is 8511 - well parallelised - and 130 ms for
+17.4M elements works out at 7.7 ns per element, which is the number that made it look
+like an obvious scalar-copy win.
+
+Rewriting it to copy contiguous runs and to spread the copy over the flattened
+`(i1, i2, i3)` space changed nothing:
+
+| | calls | total | per call |
+|---|---|---|---|
+| element-at-a-time | 60 | 7.78 s | 129.6 ms |
+| run memcpy, all threads | 60 | 8.03 s | 133.8 ms |
+| run memcpy, dim 0 only (conv state) | 60 | 7.54 s | 125.7 ms |
+
+The reason is that the 130 ms is bandwidth, not overhead. One call moves 2048 x 8 x 8511
+x 4 B = 557 MB out and the same in, 1.1 GB, and 1.1 GB / 0.130 s = 8.5 GB/s, which is
+what a read-plus-write stream achieves here. The 4-byte `memcpy` loop was already running
+at that rate because consecutive elements are contiguous in dst and the prefetcher keeps
+up; `memcpy` of 4 bytes does not cost five nanoseconds when the next one is 4 bytes
+further on.
+
+So the patch was reverted. What the measurement does show is a structural cost worth
+recording: the split-MoE path materialises a 557 MB tensor per layer, 60 times, purely so
+that two halves of one MUL_MAT_ID can be scheduled against a deferred expert read. That is
+66 GB of prefill traffic - about 7.5 s - spent on a concat that a two-accumulator form of
+the weighted sum would not need. Removing it means changing the order in which the eight
+expert rows are summed, which is exactly the kind of change the masked anchor has rejected
+before (§53.2, §77), so it is left alone rather than attempted blind.
+
+Also worth stating plainly: a measurement slip in this session compared a `-n 1` 10k run
+against the `-n 32` reference hash and produced `060fa914...`, which reads like a broken
+anchor. The reference hashes are configuration-specific; `-n 1` and `-n 32` are different
+runs and their outputs are not comparable. The check that matters reproduced both of the
+short anchors and the 10k one at its own configuration.
