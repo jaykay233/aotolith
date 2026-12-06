@@ -6894,3 +6894,114 @@ re-run after the revert:
 
 286.83 s against the 287.82 s of 84.3 is a 0.3% run-to-run difference, so the GDN pairing is
 the whole of the gain and the revert cost nothing.
+
+## 86. GDN's remaining 1.9x is rival threads, and every bench so far ran on the wrong cluster
+
+Section 85.3 explained about a fifth of the row-loop gap with a background memory stream and
+left the rest open. Two experiments close most of the remainder, and one of them changes how
+earlier numbers should be read.
+
+### 86.1 Falsified: per-token operand streaming
+
+Every standalone bench up to here passed the SAME 128 floats as `k`, `q` and `v` for all 8511
+tokens. In the model those are per-token slices of 139 MB tensors, so token `t` of head `h`
+reads a line 4.4 MB from token `t` of head `h+1`. That would affect exactly the row loops and
+not the decay, which is the shape of the gap.
+
+`scripts/gdn_stream_kq.cpp` runs both arms at the model's shape, kda off, streaming real
+139 MB k/q/v tensors for the "stream" arm and reusing one slice for "fixed":
+
+| | decay | dot(k) | mad | dot(q) | loops |
+|---|---|---|---|---|---|
+| fixed | 4.42 | 8.52 | 5.56 | 8.39 | 22.47 us |
+| stream | 4.17 | 8.29 | 5.29 | 7.94 | 21.52 us |
+
+Streaming is **0.96x**, i.e. fractionally faster, and the loops match the 22.5 us that the
+earlier benches reported. Per-token operand loads are not the cost, so the hypothesis is
+falsified and the 4.4 MB stride is harmless - the prefetcher and the 512 B line size take
+care of it.
+
+### 86.2 Rival threads reproduce most of the gap
+
+The model runs `LLAMA_MOE_IO_THREADS=4` pread threads alongside the 8 compute threads. Adding
+4 rival CPU-bound threads to the same bench:
+
+| rival threads | dot(k) | mad | dot(q) | loops |
+|---|---|---|---|---|
+| 0 | 8.29 | 5.29 | 7.94 | **21.52 us** |
+| 4 | 14.31 | 8.81 | 13.46 | **36.59 us** (1.70x) |
+| the model itself | - | - | - | **43.3 us** (1.92x) |
+
+Four rivals take the loops from 21.5 to 36.6 us, which is 76% of the distance to the model's
+43.3. There is no idle core to move them to - `nproc` is 8 and the process is confined to its
+8 cores - so the IO threads are genuinely stealing issue slots from the row walk. The
+remaining 18% is the cache pressure that 85.3 measured separately, and the two are not
+independent.
+
+### 86.3 The correction that matters: the benches ran on the fast cluster
+
+Checking affinity, not assuming it, shows the two clusters are quite different:
+
+| cores | model | frequency | who ran there |
+|---|---|---|---|
+| 0-7 | Spacemit X100 | **2200 MHz** | every standalone bench in this file |
+| 8-15 | Spacemit A100 | **1800 MHz** | the model process (`Cpus_allowed_list: 8-15`) |
+
+The standalone bins are launched from an ssh shell whose affinity is `0-7`, so they could
+never reach the A100 cluster, and `taskset -c 8` fails with `EINVAL` from that shell. The
+model, meanwhile, is confined to the A100 cluster at 1.8 GHz.
+
+The frequency ratio is 2.2/1.8 = **1.22x**. Applying it to the no-rival row loop, 21.5 us x
+1.22 = 26.3 us, against the model's 43.3 - so frequency explains 1.22 of the 1.92, rival
+threads explain most of what is left, and the two together account for the gap without
+invoking anything about the kernel.
+
+This also means the standalone numbers throughout this file - the f32 GEMM ceiling of 15
+GMAC/s (section 82), the `hp_m1`/`hp_m4` rates of 18.1/47.0 GMAC/s (section 57), the DRAM
+bandwidth of 19.7 GB/s (section 83) - were all measured on X100 cores at 2.2 GHz. Where those
+numbers were used to judge A100-resident code they are optimistic by up to 22%, so a kernel
+judged to be at 87% of its standalone ceiling may be closer to it, not further.
+
+### 86.4 Both clusters reproduce the anchor, so the assignment is not load-bearing
+
+`-C ff` (X100) and `-C ff00` (A100) both produce `538a01ea67932df3700293ec90255be0` on the
+standard prompt, and live runs confirm the flag takes effect (`Cpus_allowed_list: 0-7` for
+`-C ff`). The clusters are numerically interchangeable, which is what makes moving the model
+onto the 2.2 GHz cores worth measuring rather than a correctness question. Section "two-cluster"
+falsified running `-t 16` across BOTH clusters, which is a different experiment: it tested
+mixing, not exclusive use of the faster one.
+
+### 86.5 `-C ff` does not confine the process, which is why mixing loses
+
+Measuring "the model on the fast cluster" through `-C ff` does not give a fast-cluster run.
+Per-thread affinity during a `-C ff` prefill:
+
+```
+tid=843658 aff=8-15    <- main thread, inherited from the ssh shell
+tid=843662 aff=0-7     <- worker
+tid=843765 aff=0-7     <- worker
+tid=843776 aff=8-15    <- worker
+tid=843777 aff=8-15
+tid=843778 aff=8-15
+tid=843779 aff=8-15
+tid=843780 aff=8-15
+tid=843781 aff=8-15
+tid=843782 aff=8-15
+```
+
+Two threads moved, six did not. `ggml_thread_apply_affinity` calls
+`pthread_setaffinity_np(pthread_self(), ...)` from inside each worker, and the workers that
+had already been created and parked by the time the mask was applied keep their inherited
+`sched_setaffinity` of `8-15`. So `-C ff` produces a mixed run, and the observed result -
+comparable or worse prefill - is the mixing penalty, not a measurement of the X100 cluster.
+
+This is the mechanism behind the earlier "two-cluster" result that `-t 16` is slower: the
+thread pool does not partition cleanly onto one cluster, so any attempt to use both clusters
+lands threads on whatever they inherited and pays cross-cluster scheduling for it. A clean
+test would have to launch the process itself under `numactl`/`taskset` from a context whose
+inherited mask is already the target, and the ssh shell here is confined to `0-7`, which is
+the opposite of the model's `8-15`.
+
+The measurement is therefore left unresolved rather than reported as a win. What is
+established is the frequency difference (86.3) and that it makes the standalone benchmarks
+optimistic for code that runs on the model's cluster.
