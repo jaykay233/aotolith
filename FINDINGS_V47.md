@@ -8694,3 +8694,22 @@ bandwidth floor     62.3 ms = 16.0 tok/s  (§95, 1857 MB / 29.8 GB/s)
 ```
 
 Expert I/O is closed as the main lever (~40 ms left). Getting from 7.19 to 20 needs the dense `MUL_MAT` + non-GEMM path to drop by ~2.8x, which is the same class of work as the prefill compute gap (268 of 285 s at 10k).
+
+## 105. Prefill compute floor is 31.5 tok/s; expert I/O is only 5% of the 10k wall
+
+Canonical `-c 12288 -b 10240 -ub 10240 -t 8`, bank 640, TCM off:
+
+| arm | prompt eval | tok/s | I/O wall |
+|---|---|---|---|
+| real reads (§103.4) | 284.97 s | **29.87** | 17.1 s / 15.98 GB |
+| `LLAMA_MOE_SKIP_READ=1` | 270.03 s | **31.52** | 23 ms bookkeeping |
+
+Delta = 14.9 s, which matches the measured `pread_wall`. So **95% of the 10k wall is
+compute**, and deleting every expert read only lifts prefill from 29.9 to 31.5. The 200 tok/s
+target needs a 6.3x lift of that compute floor, not more I/O work.
+
+The LES sweep and the ubatch logs also say why a multi-row MoE kernel is the right next attack:
+a 512-row ubatch activates ~208 unique experts per layer against 4096 expert-row activations
+(~20 rows per expert). The current hp MoE path issues `gemm_kernel(..., count_m=1)` per row and
+never assigns `moe_gemm_kernel_m2` under `INTER_SIZE == 256`, so those 20 rows re-stream the
+same expert tile twenty times through L2.
