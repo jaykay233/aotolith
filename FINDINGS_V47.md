@@ -8655,3 +8655,42 @@ the expert read exactly once.
 **Decode after a 10k prefill is 1.83 tok/s**, against 2.87 measured cold after a 5-token prompt
 (§102.2 with reads). The prefill leaves the expert window cold for the decode phase, which is the
 `LLAMA_MOE_PREWARM` case the LES layer already implements and that nothing currently uses.
+
+## 104. Decode is still ~5.6 tok/s steady-state; the 1.8–3.9 figures were cold or short
+
+### 104.1 Three numbers that looked like a regression, and what each one is
+
+| figure | how it was measured | what it is |
+|---|---|---|
+| **5.59 tok/s** (178.9 ms) | `-n 320 -t 4 -tb 8`, window 64, real expert I/O | steady-state decode, comparable to §96's 5.79 |
+| **7.19 tok/s** (139.1 ms) | same, `LLAMA_MOE_SKIP_READ=1` | compute floor with current kernels, no expert bytes |
+| 3.88–3.90 tok/s | `-n 40`, window 64/96/128 | cold+short, averages the miss-heavy first tokens |
+| 1.83 tok/s | after a 10k prefill, `-n 32` | window cold after prefill, short sample |
+
+So the answer to "decode不是6+么" is **yes, in steady state it still is**. The 1.83 / 2.87 / 3.9 readings this session were not the same measurement as §96's 5.79. Window 64/96/128 on a short `-n 40` is flat to 0.02 tok/s: enlarging the window past 64 does not move the short-run average.
+
+### 104.2 Expert I/O is only ~40 ms of a 179 ms token
+
+Skip-read removes 178.9 − 139.1 = **39.8 ms/token**. The remaining 139 ms is dense weights + non-GEMM ops, which is why window / bank / MATMUL_SPLIT cannot reach 20 tok/s by themselves. Against the 50 ms/token that 20 tok/s needs, the compute floor is already 2.8x too high.
+
+### 104.3 Knobs that did not move the needle
+
+| knob | result |
+|---|---|
+| `LLAMA_MOE_DECODE_WINDOW` 64 → 96 → 128 | 3.88 / 3.90 / 3.89 on `-n 40` |
+| `--moe-slot-bank` 640 → 2560 | 722 → 715 ms on short decode |
+| `LLAMA_MOE_MATMUL_SPLIT=1` | 5.43 vs 5.59 on `-n 320` (slightly worse) |
+| TCM on (clean pool) | ≥12x slower than off (§102) |
+
+The LES sweep on 11 decode steps shows prediction recall 0.818 and only 0.374 overlap with the previous step's expert set, so the window is thrashing even when it is large enough: experts change every step, they are not a stable working set that a bigger window can hold.
+
+### 104.4 Where the remaining decode gap is
+
+```
+steady real IO     178.9 ms = 5.59 tok/s
+skip-read floor    139.1 ms = 7.19 tok/s
+20 tok/s needs      50.0 ms
+bandwidth floor     62.3 ms = 16.0 tok/s  (§95, 1857 MB / 29.8 GB/s)
+```
+
+Expert I/O is closed as the main lever (~40 ms left). Getting from 7.19 to 20 needs the dense `MUL_MAT` + non-GEMM path to drop by ~2.8x, which is the same class of work as the prefill compute gap (268 of 285 s at 10k).
