@@ -1076,7 +1076,7 @@ index 2ebd100..710f759 100644
 +
  #endif // GGML_SIMD
 diff --git a/ggml/src/ggml-cpu/spacemit/ime.cpp b/ggml/src/ggml-cpu/spacemit/ime.cpp
-index 6d4f940..dcf9324 100644
+index 6d4f940..1401240 100644
 --- a/ggml/src/ggml-cpu/spacemit/ime.cpp
 +++ b/ggml/src/ggml-cpu/spacemit/ime.cpp
 @@ -947,9 +947,10 @@ class tensor_traits_common : public tensor_traits_base {
@@ -1092,6 +1092,22 @@ index 6d4f940..dcf9324 100644
                                       n_tasks;
  
                      // Decode path: n_kv_chunks = n_tasks (one chunk per thread)
+@@ -1780,6 +1781,15 @@ void ggml_backend_cpu_riscv64_spacemit_clear_numa_thread_affinity_threaded(int t
+         if (rt != 0) {
+             GGML_ABORT("release tcm buffer failed for cpu_id: %d", ggml::cpu::riscv64_spacemit::tls_context.cpu_id);
+         }
++        // TCM_STATE_RESET (FINDINGS_V47 101.4): release hands the block back to the pool,
++        // so the thread no longer owns it. Leaving tcm_buffer set and cpu_id >= 0 made the
++        // next set_numa_thread_affinity skip the acquire (`cpu_id == -1` guard) and then call
++        // spine_mem_pool_tcm_mem_wait on a block it had already given up. That is the
++        // "wait tcm buffer failed for cpu_id: N" abort seen at -t 8 with 8 blocks and
++        // 8 worker threads: the last threads to bind waited on blocks released earlier.
++        ggml::cpu::riscv64_spacemit::tls_context.tcm_buffer      = nullptr;
++        ggml::cpu::riscv64_spacemit::tls_context.tcm_buffer_size = 0;
++        ggml::cpu::riscv64_spacemit::tls_context.cpu_id          = -1;
+     }
+ }
+ }
 diff --git a/ggml/src/ggml-cpu/spacemit/ime.h b/ggml/src/ggml-cpu/spacemit/ime.h
 index 6849dd9..d9fd173 100644
 --- a/ggml/src/ggml-cpu/spacemit/ime.h
