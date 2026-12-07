@@ -8713,3 +8713,31 @@ a 512-row ubatch activates ~208 unique experts per layer against 4096 expert-row
 (~20 rows per expert). The current hp MoE path issues `gemm_kernel(..., count_m=1)` per row and
 never assigns `moe_gemm_kernel_m2` under `INTER_SIZE == 256`, so those 20 rows re-stream the
 same expert tile twenty times through L2.
+
+## 106. TCM MoE-only staging: +7–9% prefill, without the dense-path 12x tax
+
+### 106.1 The change
+
+`SPACEMIT_TCM_MOE_ONLY=1` leaves TCM allocated and usable for `MUL_MAT_ID`, but forces
+`tcm_buffer = nullptr` inside the dense `MUL_MAT` path. §102 showed full TCM is ≥12x slower
+because dense ops copy operands into a 384 KB scratchpad and consume them once. MoE already
+has a branch that copies an expert tile into TCM once and reuses it across rows of that expert
+(`ime.cpp` around the `src1_cur_end - src1_cur_start >= 4` staging). The env separates those two.
+
+### 106.2 Measured on 2k (`-b 2048 -ub 2048 -t 8`), pool reclaimed before each arm
+
+| arm | skip-read | real I/O |
+|---|---|---|
+| `SPACEMIT_DISABLE_TCM=1` | 40.42 tok/s | 28.11 tok/s |
+| `SPACEMIT_TCM_MOE_ONLY=1` | **44.26 tok/s** (+9.5%) | **30.15 tok/s** (+7.3%) |
+
+No abort; `spacemit-tcm-smi` shows blocks held by the process during the MoE-only arm. This is
+the first positive TCM result on this board for MiniCPM-V-4.7.
+
+### 106.3 Why it is smaller than the PPT's 20.8%
+
+The PPT gain was inside a fused GEMM that reused a weight block across an output tile. Our MoE
+path still issues `count_m=1` hp kernels and only stages the expert tile for the multi-row loop
+when TCM is present. The 7–9% is the staging/reuse that was previously disabled by
+`SPACEMIT_DISABLE_TCM=1` in every benchmark script. A real `moe_m2`/`moe_m4` hp kernel that
+loads B once for several A rows is still the larger remaining compute lever (§105).

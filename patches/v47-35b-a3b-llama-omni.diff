@@ -1076,10 +1076,38 @@ index 2ebd100..710f759 100644
 +
  #endif // GGML_SIMD
 diff --git a/ggml/src/ggml-cpu/spacemit/ime.cpp b/ggml/src/ggml-cpu/spacemit/ime.cpp
-index 6d4f940..1401240 100644
+index 6d4f940..d7b5711 100644
 --- a/ggml/src/ggml-cpu/spacemit/ime.cpp
 +++ b/ggml/src/ggml-cpu/spacemit/ime.cpp
-@@ -947,9 +947,10 @@ class tensor_traits_common : public tensor_traits_base {
+@@ -24,6 +24,7 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <cassert>
++#include <cstdlib>
+ #include <cerrno>
+ #include <cmath>
+ #include <cstdio>  // for GGML_ASSERT
+@@ -337,9 +338,18 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
+         }
+ 
+         uintptr_t ws_ptr = reinterpret_cast<uintptr_t>(params->wdata);
+-
+         void *        tcm_buffer      = ggml::cpu::riscv64_spacemit::tls_context.tcm_buffer;
+         const int64_t tcm_buffer_size = ggml::cpu::riscv64_spacemit::tls_context.tcm_buffer_size;
++        // SPACEMIT_TCM_MOE_ONLY: keep TCM for MUL_MAT_ID expert staging, but do not
++        // stage dense MUL_MAT operands into the 384 KB scratchpad. FINDINGS_V47 102
++        // measured the dense path at >=12x slower with TCM on, because each dispatch
++        // copies once and consumes once. MoE still benefits from loading an expert tile once.
++        if (tcm_buffer != nullptr) {
++            const char * moe_only = std::getenv("SPACEMIT_TCM_MOE_ONLY");
++            if (moe_only != nullptr && moe_only[0] != 0 && moe_only[0] != '0') {
++                tcm_buffer = nullptr;
++            }
++        }
+ 
+         auto * quant_a_buffer = reinterpret_cast<uint8_t *>(ws_ptr);
+ 
+@@ -947,9 +957,10 @@ class tensor_traits_common : public tensor_traits_base {
  
                      // Tiled flash attention scratch (tile sizes defined in common.h)
                      // Per-thread: Q_q + KQ + mask + VKQ32 + V32 + K_f32 + padding
@@ -1092,7 +1120,7 @@ index 6d4f940..1401240 100644
                                       n_tasks;
  
                      // Decode path: n_kv_chunks = n_tasks (one chunk per thread)
-@@ -1780,6 +1781,15 @@ void ggml_backend_cpu_riscv64_spacemit_clear_numa_thread_affinity_threaded(int t
+@@ -1780,6 +1791,15 @@ void ggml_backend_cpu_riscv64_spacemit_clear_numa_thread_affinity_threaded(int t
          if (rt != 0) {
              GGML_ABORT("release tcm buffer failed for cpu_id: %d", ggml::cpu::riscv64_spacemit::tls_context.cpu_id);
          }
